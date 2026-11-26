@@ -1,0 +1,152 @@
+# gemini-delegate
+
+把本机现成的多 Agent 委派脚本 `run_delegate.sh` 接进 Gemini Mac App 的本地 MCP 服务。
+Gemini 负责拆解和复盘，重活交给 `coder` 通道（Claude Code，走智谱 GLM Coding Plan），
+AGY 和 Claude 的额度都不动。
+
+## 它提供三个工具
+
+| 工具 | 作用 | Gemini 侧的性质 |
+|---|---|---|
+| `delegate_start` | 把一份简报派给本地 agent，立即返回 `task_id` | 会改动文件，标记为破坏性操作 |
+| `delegate_check` | 查进度和结果；任务没完时最多等 25 秒 | 只读 |
+| `delegate_list` | 列出最近的任务 | 只读 |
+
+Gemini 客户端单次工具调用约 30 秒就会超时，所以任务被拆成“启动 + 轮询”两步：
+启动交给一个独立的脱离进程去跑，状态全部落在 `tasks/<task_id>/` 下。
+即使 Gemini 中途重启了 MCP 进程，`delegate_check` 照样能查到。
+
+## 先读这一节：安全模型
+
+在 Gemini 里给这个服务打开“完全访问文件”和“联网”之后，**约束它的就不再是 Gemini 的沙盒，而是本服务的白名单**。
+
+白名单管住的：
+
+- **目录**：`cwd` 必须落在 `allowed_dirs` 之内（解析过符号链接，`..` 和软链接都出不去），且必须在家目录下。
+- **角色**：默认只有 `coder`。会动 AGY 额度的 `scout` / `fast` / `heavy` / `architect` 要手动加。
+- **降级**：`run_delegate.sh` 失败时默认会降到 `fast`（AGY）。这里默认传 `--fallback none`，失败就返回失败报告。
+- **并发**：最多 2 个任务同时跑；同一个目录同时只允许 1 个。
+- **命令**：`test_cmd` 里的每个前缀各成一条 `Bash(<前缀>:*)` 规则，coder 只能运行这些命令，加上读写目录内的文件。
+  为空时沿用 `run_delegate.sh` 自己的默认值（只有 `python3`，在 Node / uv / Go 项目里跑不了测试）。
+  这个值只来自 `config.json`，模型没有任何参数可以改它。
+  但仓库自己的 `.claude/settings.json` 范围更大：那里如果放行了 `Bash`，对仓库内所有 Claude Code 会话生效，
+  包括这里派出的任务，上面的命令限制就不再起作用。
+- **时限**：到点连子进程一起结束，时长见 `default_timeout_seconds`。
+
+白名单**管不住**的，需要你知道：
+
+- `coder` 通道允许 agent 运行 `python3` 开头的命令，这实际上等于能在本机执行任意代码。这是 `run_delegate.sh` 的既有设计，本服务没有放宽也没有收紧。
+- 所以真正的闸门是**你在 Gemini 里对每次 `delegate_start` 的确认**，以及你确认时看到的那份简报。不要不看简报就放行。
+- 目录白名单是“路由守卫”，不是针对恶意简报的隔离墙。
+
+## 接入 Gemini
+
+1. **打开一个目录。** 编辑 `config.json` 的 `allowed_dirs`，例如：
+
+   ```json
+   "allowed_dirs": ["/Users/you/work/some-repo"]
+   ```
+
+   建议只放 git 仓库，这样改坏了能回退。
+
+2. **取出要填的命令，并顺手校验配置：**
+
+   ```bash
+   ~/work/gemini-delegate-mcp/.venv/bin/python ~/work/gemini-delegate-mcp/server.py --check-config
+   ```
+
+3. **在 Gemini App 里添加本地 MCP 服务**（设置 → Connectors → 自定义应用 → 添加）：
+
+   | 字段 | 填写内容 |
+   |---|---|
+   | 名称 | `gemini-delegate` |
+   | 命令 | `/Users/you/work/gemini-delegate-mcp/.venv/bin/python` |
+   | 参数 | `/Users/you/work/gemini-delegate-mcp/server.py` |
+   | 完全访问文件（Allow full file access） | **勾选** |
+
+   界面文案随版本变化，以上是从 v1.150.3 的安装包里读到的标签。添加时 Gemini 会实际拉起一次服务做校验，
+   不勾“完全访问文件”可能直接失败。
+
+4. **把第 1 步的目录也加为 Connected folder。** Gemini 自己的文件工具只能看这些目录，两边要一致。
+
+5. **第一次对话时允许联网。** Claude Code 要访问模型端点。Gemini 会问“本次对话允许联网”还是“始终允许”。
+
+## 第一次验证
+
+在 Gemini 里新建一个 Task，挂上那个目录，按这个顺序试：
+
+1. 让它列出目录里的文件 → 确认 Gemini 自己能读到。
+2. 让它“只读地看一下这个项目的结构，不要改任何文件” → 会弹一次确认，放行后看它能否回报结果。
+3. 用 `delegate_list` 查到刚才的任务 → 确认状态是 `done`。
+
+想绕开 Gemini、直接在本机验证整条链路（会花一点 GLM 额度）：
+
+```bash
+~/work/gemini-delegate-mcp/.venv/bin/python \
+  ~/work/gemini-delegate-mcp/tests/e2e_real.py ~/work/some-empty-dir
+```
+
+## 当前配置：some-repo（全部开放）
+
+这个仓库对 Claude Code 完全开放：
+
+- `allowed_dirs` 是 `~/work/some-repo`，主工作区和 `.trees/` 下的 worktree 都能派活。
+- 仓库里的 `.claude/settings.json` 放行了 `Bash`，Claude Code 在这个仓库里可以运行任意命令
+  （已实测，包括 `git commit` 和 `git reset --hard`）。这对仓库内**所有** Claude Code 会话生效：
+  你自己的交互会话、AGY 委派的 coder、这里派出的任务。
+- `test_cmd` 仍然保留，给没有放行文件的 worktree 兜底：新建的 worktree 里不会有未提交的 `.claude/settings.json`，
+  想让 worktree 也全开放，就把它提交。
+- `default_timeout_seconds` 是 1800 秒，因为 app 全量测试一轮约 4 分钟。
+
+服务自己还在管的只有：目录必须在这个仓库内、同一目录同时只跑一个任务、最多两个任务并行、到时限结束进程。
+
+要知道的一点：本机 launchd 的 monitor / web / 定时任务就是从主工作区启动的，改到一半的代码会被当晚的定时任务执行。
+`AGENTS.md` 里写了这条事实，以及「推送、部署、碰真实账本只在你明确要求时做」。这是给 Gemini 的约定，不是技术限制。
+
+给 Gemini 的说明在仓库根目录的 `AGENTS.md`。
+
+## 配置项
+
+都在 `config.json` 里，改完即生效，不用重启。
+
+| 键 | 默认值 | 说明 |
+|---|---|---|
+| `allowed_dirs` | `[]` | 允许派活的目录。为空时任何目录都会被拒绝 |
+| `allowed_roles` | `["coder"]` | 允许 Gemini 使用的角色 |
+| `max_concurrent` | `2` | 同时运行的任务上限 |
+| `min_timeout_seconds` | `30` | 单个任务时限的下限 |
+| `default_timeout_seconds` | `900` | 单个任务时限的默认值 |
+| `max_timeout_seconds` | `3600` | 单个任务时限的上限 |
+| `max_brief_chars` | `20000` | 简报长度上限 |
+| `test_cmd` | `""` | coder 可以运行的命令前缀，逗号分隔，每条成为一条独立的 `Bash(<前缀>:*)` 规则 |
+| `allow_fallback` | `false` | 是否允许 `run_delegate.sh` 在失败时降级到其他通道 |
+| `keep_session` | `true` | 保留 agent 会话，供后续任务续接（`resume_task`） |
+| `retention_days` | `14` | 已结束任务的保留天数 |
+| `shell` | `/bin/zsh` | 用来加载登录环境的 shell |
+| `login_shell` | `true` | 用登录 shell 启动任务，以获得 PATH、代理等变量 |
+| `run_delegate` | `~/.agents/skills/...` | 委派脚本的路径 |
+| `state_dir` | `~/work/gemini-delegate-mcp/tasks` | 任务状态目录 |
+
+## 排查
+
+- **Gemini 里添加失败**：点该服务的 Server logs 看日志；或在终端直接运行第 3 步的命令和参数。
+- **任务失败**：`delegate_check` 的结果里会带 `failed.attempts` 和 `failed.next`。原始输出在
+  `tasks/<task_id>/out.json`，过程日志在同目录的 `runner.log`。
+- **任务卡在 running**：运行中的进程超过时限仍未结束，会被标记为 `lost`。
+- **测试命令被拒绝**（结果里有 `permission_denials`，或 agent 回报“被权限系统拦截”）：检查
+  `~/.agents/skills/multi-agent-delegation/scripts/run_delegate.sh` 是否给每个前缀生成了独立的 `Bash(<前缀>:*)` 规则。
+  它曾把多条规则拼成 `Bash(a:*,b:*)`，Claude Code 不会在括号内按逗号拆分，结果一条都匹配不上。
+  换用或升级这个技能后要留意这个问题是否复现。
+
+## 测试
+
+```bash
+cd ~/work/gemini-delegate-mcp
+.venv/bin/python -m unittest discover -s tests      # 守卫与生命周期，用替身脚本，不花额度
+.venv/bin/python tests/smoke.py                     # 走真实 MCP 协议，按 Gemini 的方式（裸环境）启动
+```
+
+## 停用
+
+在 Gemini 里删除这个 MCP 服务即可。要彻底移除，再删掉 `~/work/gemini-delegate-mcp` 目录；
+它没有在别处留下任何东西。

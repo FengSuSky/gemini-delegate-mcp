@@ -1,0 +1,4 @@
+.venv/
+tasks/
+tests/.tmp/
+__pycache__/
