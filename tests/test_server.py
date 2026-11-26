@@ -121,7 +121,7 @@ class StartAndCheck(Base):
         self.assertEqual(json.loads((self.state / task_id / "meta.json").read_text())["status"], "done")
 
     def test_command_prefixes_come_from_the_config_and_nowhere_else(self):
-        prefixes = "run pytest,node --test,git status"
+        prefixes = "pytest,node --test,git status"
         self.save_config(test_cmd=prefixes)
         task_id = self.start()["task_id"]
         self.wait_finished(task_id)

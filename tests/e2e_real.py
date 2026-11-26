@@ -7,8 +7,9 @@ machine. The server is launched the way the Gemini app launches it.
 
 Run:  .venv/bin/python tests/e2e_real.py <directory open for delegation> [<directory that must be refused>]
 
-The brief below is written for a worktree of the some-repo repository: it runs the
-commands that repo's test_cmd allows and changes nothing.
+The built-in brief is only a template: steps 5-6 are placeholder test commands, so
+replace them with the ones your target repo's test_cmd allows, or pass your own
+brief with --brief. It only reads and changes nothing.
 """
 
 import argparse
@@ -39,8 +40,8 @@ BRIEF = """## Goal
 2. `git status --short`
 3. `git log --oneline -3`
 4. `ls`
-5. `pytest -q`
-6. `node --test`
+5. `<你的 Python 测试命令>`
+6. `<你的 Node 测试命令>`
 
 ## Scope
 只允许运行上面 6 条命令。禁止：修改 / 新建 / 删除文件、git commit、运行任何其他命令。

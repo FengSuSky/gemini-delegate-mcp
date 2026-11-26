@@ -93,24 +93,21 @@ Gemini 客户端单次工具调用约 30 秒就会超时，所以任务被拆成
   ~/work/gemini-delegate-mcp/tests/e2e_real.py ~/work/some-empty-dir
 ```
 
-## 当前配置：some-repo（全部开放）
+## 想要"完全开放"时怎么配
 
-这个仓库对 Claude Code 完全开放：
+如果目标是让 Claude Code 在某个仓库里自由动手，可以这样配（代价是该仓库内任意命令都能被派出执行，谨慎使用）：
 
-- `allowed_dirs` 是 `~/work/some-repo`，主工作区和 `.trees/` 下的 worktree 都能派活。
-- 仓库里的 `.claude/settings.json` 放行了 `Bash`，Claude Code 在这个仓库里可以运行任意命令
-  （已实测，包括 `git commit` 和 `git reset --hard`）。这对仓库内**所有** Claude Code 会话生效：
-  你自己的交互会话、AGY 委派的 coder、这里派出的任务。
+- `allowed_dirs` 只放那一个仓库目录，主工作区和 `.trees/` 下的 worktree 都能派活。
+- 目标仓库的 `.claude/settings.json` 里放行 `Bash`，则仓库内**所有** Claude Code 会话都能运行任意命令
+  （包括 `git commit` 和 `git reset --hard`）：你自己的交互会话、AGY 委派的 coder、这里派出的任务。
 - `test_cmd` 仍然保留，给没有放行文件的 worktree 兜底：新建的 worktree 里不会有未提交的 `.claude/settings.json`，
-  想让 worktree 也全开放，就把它提交。
-- `default_timeout_seconds` 是 1800 秒，因为 app 全量测试一轮约 4 分钟。
+  想让 worktree 也放行，就把它提交。
+- `default_timeout_seconds` 按目标仓库一轮全量测试的耗时来定。
 
-服务自己还在管的只有：目录必须在这个仓库内、同一目录同时只跑一个任务、最多两个任务并行、到时限结束进程。
+服务自己还在管的只有：目录必须在白名单内、同一目录同时只跑一个任务、最多两个任务并行、到时限结束进程。
 
-要知道的一点：本机 launchd 的 monitor / web / 定时任务就是从主工作区启动的，改到一半的代码会被当晚的定时任务执行。
-`AGENTS.md` 里写了这条事实，以及「推送、部署、碰真实账本只在你明确要求时做」。这是给 Gemini 的约定，不是技术限制。
-
-给 Gemini 的说明在仓库根目录的 `AGENTS.md`。
+还有一个容易忽略的事实：如果目标仓库有由 launchd 或 CI 从主工作区启动的定时任务，改到一半的代码会被当晚的任务执行。
+建议把这条写进目标仓库的 `AGENTS.md`，并约定「推送、部署、碰生产数据只在你明确要求时做」——这是给模型的约定，不是技术限制。
 
 ## 配置项
 
