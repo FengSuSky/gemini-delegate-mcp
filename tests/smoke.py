@@ -81,11 +81,16 @@ async def main() -> None:
                     for t in tools
                 )
                 print(f"protocol {hello.protocol_version}; server '{hello.server_info.name}'; tools: {summary}")
-                assert [t.name for t in tools] == ["delegate_start", "delegate_check", "delegate_list"]
+                assert [t.name for t in tools] == [
+                    "delegate_start",
+                    "delegate_check",
+                    "delegate_list",
+                    "delegate_cancel",
+                ]
                 wire = tools[0].annotations.model_dump(by_alias=True, exclude_none=True)
                 assert wire == {
                     "readOnlyHint": False,
-                    "destructiveHint": True,
+                    "destructiveHint": False,
                     "idempotentHint": False,
                     "openWorldHint": True,
                 }, wire

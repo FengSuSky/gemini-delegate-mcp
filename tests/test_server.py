@@ -54,18 +54,35 @@ class Base(unittest.TestCase):
         }
         self.save_config()
         self.saved_env = {key: os.environ.get(key) for key in ("GDM_CONFIG", "STUB_SLEEP")}
+        self.started = []
         os.environ["GDM_CONFIG"] = str(self.cfg_path)
 
     def tearDown(self):
-        for key, value in self.saved_env.items():
-            if value is None:
-                os.environ.pop(key, None)
-            else:
-                os.environ[key] = value
-        deadline = time.time() + 20
-        while server.running_tasks(server.load_config()) and time.time() < deadline:
-            time.sleep(0.2)
-        shutil.rmtree(self.root, ignore_errors=True)
+        try:
+            # Wait with this test's own config: restore the env only afterwards, or
+            # load_config() would point at the real state dir and every test would
+            # idle for the full deadline.
+            deadline = time.time() + 20
+            while time.time() < deadline:
+                try:
+                    cfg = server.load_config()
+                except Exception:  # a test may deliberately corrupt its config
+                    break
+                running = [
+                    meta
+                    for path, meta in server.task_dirs(cfg)
+                    if path.name in self.started and server.refresh(path, meta).get("status") == "running"
+                ]
+                if not running:
+                    break
+                time.sleep(0.2)
+        finally:
+            for key, value in self.saved_env.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
+            shutil.rmtree(self.root, ignore_errors=True)
 
     def save_config(self, **overrides):
         self.cfg.update(overrides)
@@ -74,7 +91,9 @@ class Base(unittest.TestCase):
     def start(self, **kwargs):
         request = {"role": "coder", "title": "stub task", "brief": "## Goal\ndo the thing", "cwd": str(self.work)}
         request.update(kwargs)
-        return server.start_task(**request)
+        started = server.start_task(**request)
+        self.started.append(started["task_id"])
+        return started
 
     def wait_finished(self, task_id, timeout=30):
         cfg = server.load_config()
@@ -255,6 +274,33 @@ class Guardrails(Base):
         self.assertEqual(self.wait_finished(second["task_id"])["status"], "done")
         self.assertEqual(self.wait_finished(self.start(cwd=str(third_dir))["task_id"])["status"], "done")
 
+    def test_subdirectory_of_a_running_git_repo_is_refused_but_worktree_is_allowed(self):
+        os.environ["STUB_SLEEP"] = "3"
+        repo = self.work / "repo"
+        sub = repo / "sub"
+        sub.mkdir(parents=True)
+        subprocess.run(["git", "init", str(repo)], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@example.com"], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+        (sub / "a.txt").write_text("hi\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True)
+
+        wt = repo / ".trees" / "wt1"
+        subprocess.run(
+            ["git", "-C", str(repo), "worktree", "add", "-b", "wt1", str(wt)],
+            check=True,
+            capture_output=True,
+        )
+
+        first = self.start(cwd=str(repo))
+        with self.assertRaisesRegex(server.Refused, "already running in"):
+            self.start(cwd=str(sub))
+        # A separate git worktree has its own toplevel, so it can run concurrently.
+        second = self.start(cwd=str(wt))
+        self.assertEqual(self.wait_finished(first["task_id"])["status"], "done")
+        self.assertEqual(self.wait_finished(second["task_id"])["status"], "done")
+
     def test_malformed_or_unknown_task_ids_are_refused(self):
         for bad in ("../", "../../etc", "not-a-task", "20260101T000000Z-zzzzzzzz", ""):
             with self.assertRaises(server.Refused):
@@ -275,6 +321,36 @@ class Recovery(Base):
         view = server.task_view(server.load_config(), "20260101T000000Z-00000000")
         self.assertEqual(view["status"], "lost")
         self.assertIn("outcome is unknown", view["error"])
+
+    def test_startup_grace_period_avoids_marking_brand_new_task_without_pid_as_lost(self):
+        self.write_task(pid=None, started_days_ago=0)
+        view = server.task_view(server.load_config(), "20260101T000000Z-00000000")
+        self.assertEqual(view["status"], "running")
+
+    def test_concurrent_update_meta_calls_do_not_clobber_fields(self):
+        import threading
+
+        self.write_task(pid=os.getpid())
+        path = self.state / "20260101T000000Z-00000000"
+        errors = []
+
+        def worker(idx):
+            try:
+                for j in range(10):
+                    server.update_meta(path, **{f"k_{idx}_{j}": j})
+            except Exception as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(errors, [])
+        meta = server.read_meta(path)
+        for i in range(4):
+            for j in range(10):
+                self.assertEqual(meta.get(f"k_{i}_{j}"), j)
 
     def write_task(self, pid, started_days_ago=0):
         path = self.state / "20260101T000000Z-00000000"
@@ -402,6 +478,132 @@ class Tools(Base):
         again = server.wait_for_task(task_id, wait_seconds=25, offset=0, max_chars=100)
         self.assertEqual(again["status"], "done")
         self.assertLess(time.time() - began, 1)
+
+
+class HarnessUpgrades(Base):
+    def _init_git_repo(self, name="repo"):
+        repo = self.work / name
+        repo.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["git", "init", str(repo)], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@example.com"], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+        (repo / "README.md").write_text("hello\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True)
+        return repo
+
+    def test_cancel_stops_a_running_task_and_frees_the_directory_lock(self):
+        task_id = self.start(role="hang", timeout_seconds=60)["task_id"]
+        time.sleep(0.6)
+        cancelled = server.delegate_cancel(task_id=task_id)
+        self.assertEqual(cancelled["status"], "cancelled")
+        self.assertTrue(cancelled["cancelled"])
+        view = server.task_view(server.load_config(), task_id)
+        self.assertEqual(view["status"], "cancelled")
+        self.assertIn("cancelled", view["next"].lower())
+        # Cancelling an already-finished task is idempotent and non-destructive.
+        again = server.delegate_cancel(task_id=task_id)
+        self.assertEqual(again["status"], "cancelled")
+        self.assertFalse(again["cancelled"])
+        # Directory lock is freed immediately.
+        followup = self.start()
+        self.assertEqual(self.wait_finished(followup["task_id"])["status"], "done")
+
+    def test_git_changes_summary_is_captured_on_completion(self):
+        repo = self._init_git_repo("changes-repo")
+        (repo / "README.md").write_text("hello\nworld\n", encoding="utf-8")
+        task_id = self.start(cwd=str(repo))["task_id"]
+        view = self.wait_finished(task_id)
+        self.assertEqual(view["status"], "done")
+        self.assertIn("changes", view)
+        self.assertEqual(view["changes"]["commits_made"], 0)
+        self.assertGreaterEqual(view["changes"]["dirty_count"], 1)
+        self.assertIn("README.md", view["changes"]["diff_stat"])
+
+    def test_worktree_mode_creates_isolated_branch_and_allows_parallel_runs(self):
+        os.environ["STUB_SLEEP"] = "2"
+        repo = self._init_git_repo("wt-repo")
+        first = self.start(cwd=str(repo), worktree=True)
+        second = self.start(cwd=str(repo), worktree=True)
+        self.assertIn("worktree", first)
+        self.assertNotEqual(first["cwd"], str(repo))
+        self.assertTrue(Path(first["cwd"]).is_dir())
+        self.assertNotEqual(first["worktree"]["branch"], second["worktree"]["branch"])
+        self.assertEqual(self.wait_finished(first["task_id"])["status"], "done")
+        self.assertEqual(self.wait_finished(second["task_id"])["status"], "done")
+        # Cannot combine worktree=True with resume_task.
+        with self.assertRaisesRegex(server.Refused, "Cannot combine worktree"):
+            self.start(cwd=str(repo), resume_task=first["task_id"], worktree=True)
+        # Non-git directory refuses worktree=True.
+        non_git = self.work / "plain"
+        non_git.mkdir()
+        with self.assertRaisesRegex(server.Refused, "requires cwd to be inside a git repository"):
+            self.start(cwd=str(non_git), worktree=True)
+
+    def test_live_event_progress_and_permission_denial_warning(self):
+        task_id = "20260101T000000Z-abcdef01"
+        path = self.state / task_id
+        path.mkdir(parents=True)
+        server.write_meta(
+            path,
+            {
+                "role": "coder",
+                "title": "live",
+                "cwd": str(self.work),
+                "status": "running",
+                "created_at": time.time(),
+                "started_at": time.time(),
+                "timeout_seconds": 60,
+                "pid": os.getpid(),
+            },
+        )
+        (path / "out.json.events.jsonl").write_text(
+            "\n".join(
+                [
+                    json.dumps(
+                        {
+                            "type": "assistant",
+                            "message": {
+                                "content": [
+                                    {"type": "text", "text": "Running tests now."},
+                                    {
+                                        "type": "tool_use",
+                                        "name": "Bash",
+                                        "input": {"command": ".venv/bin/python -m unittest", "description": "Run tests"},
+                                    },
+                                ]
+                            },
+                        }
+                    ),
+                    json.dumps({"type": "system", "subtype": "permission_denied", "tool_name": "Bash"}),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        view = server.task_view(server.load_config(), task_id)
+        self.assertEqual(view["progress"]["tool_calls"], 1)
+        self.assertEqual(view["progress"]["permission_denials"], 1)
+        self.assertIn("Bash: Run tests", view["progress"]["recent_tools"])
+        self.assertEqual(view["progress"]["last_message"], "Running tests now.")
+
+        # When done with permission_denials, next warns and includes samples.
+        server.update_meta(path, status="done", exit_code=0, finished_at=time.time())
+        (path / "out.json").write_text(
+            json.dumps(
+                {
+                    "result": "blocked",
+                    "permission_denials": [
+                        {"tool_name": "Bash", "tool_input": {"command": ".venv/bin/python -m unittest"}}
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        done = server.task_view(server.load_config(), task_id)
+        self.assertEqual(done["permission_denials"]["count"], 1)
+        self.assertIn("Bash: .venv/bin/python -m unittest", done["permission_denials"]["samples"])
+        self.assertIn("permission denial", done["next"])
 
 
 if __name__ == "__main__":

@@ -3,3 +3,4 @@ tasks/
 config.json
 tests/.tmp/
 __pycache__/
+.claude/settings.local.json

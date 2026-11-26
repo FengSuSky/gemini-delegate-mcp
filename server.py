@@ -17,6 +17,8 @@ the server process in between.
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
+import fcntl
 import json
 import os
 import re
@@ -42,10 +44,11 @@ BASE_DIR = Path(__file__).resolve().parent
 TASK_ID_RE = re.compile(r"^\d{8}T\d{6}Z-[0-9a-f]{8}$")
 SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_.\-]{1,200}$")
 KILL_GRACE_SECONDS = 5
+STARTUP_GRACE_SECONDS = 5
 # A runner kills its own task at the deadline, so a task still marked running this
 # long after it means the runner itself died.
 LOST_AFTER_SECONDS = 120
-MAX_WAIT_SECONDS = 25
+MAX_WAIT_SECONDS = 15
 SANDBOX_HINT = " (in the Gemini app, turn on 'Allow full file access' for this MCP server)"
 
 DEFAULTS: dict[str, Any] = {
@@ -164,25 +167,40 @@ def task_path(cfg: dict[str, Any], task_id: str) -> Path:
     return path
 
 
+@contextmanager
+def meta_lock(path: Path):
+    lock_path = path / ".meta.lock"
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
 def read_meta(path: Path) -> dict[str, Any]:
     return json.loads((path / "meta.json").read_text(encoding="utf-8"))
 
 
 def write_meta(path: Path, meta: dict[str, Any]) -> None:
-    tmp = path / f"meta.json.{os.getpid()}.tmp"
+    tmp = path / f"meta.json.{os.getpid()}.{threading.get_ident()}.tmp"
     tmp.write_text(json.dumps(meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     os.chmod(tmp, 0o600)
     os.replace(tmp, path / "meta.json")
 
 
 def update_meta(path: Path, only_if_status: str | None = None, **fields: Any) -> dict[str, Any]:
-    """Change the given fields and leave the rest to whoever wrote them last."""
-    meta = read_meta(path)
-    if only_if_status is not None and meta.get("status") != only_if_status:
+    """Change the given fields atomically under an advisory file lock."""
+    with meta_lock(path):
+        meta = read_meta(path)
+        if only_if_status is not None and meta.get("status") != only_if_status:
+            return meta
+        meta.update(fields)
+        write_meta(path, meta)
         return meta
-    meta.update(fields)
-    write_meta(path, meta)
-    return meta
 
 
 def iso(stamp: float) -> str:
@@ -212,14 +230,18 @@ def refresh(path: Path, meta: dict[str, Any]) -> dict[str, Any]:
     if meta.get("status") != "running":
         return meta
     reap()
-    deadline = (meta.get("started_at") or 0) + meta.get("timeout_seconds", 0) + LOST_AFTER_SECONDS
-    if time.time() < deadline and pid_alive(meta.get("pid")):
+    now = time.time()
+    started_at = meta.get("started_at") or 0
+    if meta.get("pid") is None and (now - started_at) < STARTUP_GRACE_SECONDS:
+        return meta
+    deadline = started_at + meta.get("timeout_seconds", 0) + LOST_AFTER_SECONDS
+    if now < deadline and pid_alive(meta.get("pid")):
         return meta
     return update_meta(
         path,
         only_if_status="running",
         status="lost",
-        finished_at=time.time(),
+        finished_at=now,
         error="the runner stopped without reporting; the task outcome is unknown",
     )
 
@@ -248,6 +270,81 @@ def log_tail(path: Path, limit: int = 2000) -> str:
         return handle.read().decode("utf-8", errors="replace")[-limit:]
 
 
+def _tool_summary(name: str, tool_input: Any) -> str:
+    if not isinstance(tool_input, dict):
+        return name
+    detail = (
+        tool_input.get("description")
+        or tool_input.get("command")
+        or tool_input.get("file_path")
+        or tool_input.get("path")
+        or tool_input.get("pattern")
+        or ""
+    )
+    if isinstance(detail, str) and detail.strip():
+        snippet = " ".join(detail.split())[:120]
+        return f"{name}: {snippet}"
+    return name
+
+
+def parse_event_progress(path: Path, max_bytes: int = 524288) -> dict[str, Any] | None:
+    """Extract live progress from out.json.events.jsonl written during execution."""
+    events_path = path / "out.json.events.jsonl"
+    if not events_path.is_file():
+        return None
+    try:
+        with open(events_path, "rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            size = handle.tell()
+            start = max(0, size - max_bytes)
+            handle.seek(start)
+            raw = handle.read().decode("utf-8", errors="replace")
+    except OSError:
+        return None
+    lines = raw.splitlines()
+    if start > 0 and lines:
+        lines = lines[1:]  # drop potentially truncated first line
+    tool_calls = 0
+    recent_tools: list[str] = []
+    denials = 0
+    last_message = ""
+    for line in lines:
+        line = line.strip()
+        if not line or '"thinking_tokens"' in line:
+            continue
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(ev, dict):
+            continue
+        ev_type = ev.get("type")
+        if ev_type == "system" and ev.get("subtype") == "permission_denied":
+            denials += 1
+        elif ev_type == "assistant":
+            msg = ev.get("message")
+            content = msg.get("content") if isinstance(msg, dict) else None
+            if isinstance(content, list):
+                for item in content:
+                    if not isinstance(item, dict):
+                        continue
+                    if item.get("type") == "tool_use":
+                        tool_calls += 1
+                        recent_tools.append(_tool_summary(str(item.get("name", "?")), item.get("input")))
+                    elif item.get("type") == "text" and isinstance(item.get("text"), str) and item["text"].strip():
+                        last_message = " ".join(item["text"].split())[:200]
+    if not (tool_calls or denials or last_message):
+        return None
+    progress: dict[str, Any] = {
+        "tool_calls": tool_calls,
+        "recent_tools": recent_tools[-5:],
+        "permission_denials": denials,
+    }
+    if last_message:
+        progress["last_message"] = last_message
+    return progress
+
+
 def parse_output(path: Path) -> tuple[str, dict[str, Any]]:
     """-> (result text, what is worth knowing about the run) from the harness JSON."""
     out = path / "out.json"
@@ -268,9 +365,13 @@ def parse_output(path: Path) -> tuple[str, dict[str, Any]]:
             info[key] = data[key]
     denials = [d for d in data.get("permission_denials") or [] if isinstance(d, dict)]
     if denials:
+        samples = []
+        for d in denials[:5]:
+            samples.append(_tool_summary(str(d.get("tool_name", "?")), d.get("tool_input")))
         info["permission_denials"] = {
             "count": len(denials),
             "tools": [d.get("tool_name", "?") for d in denials[:10]],
+            "samples": samples,
         }
     session_id = data.get("session_id") or data.get("conversation_id")
     if isinstance(session_id, str) and SESSION_ID_RE.match(session_id):
@@ -295,10 +396,18 @@ def task_view(cfg: dict[str, Any], task_id: str, offset: int = 0, max_chars: int
         "timeout_seconds": meta.get("timeout_seconds"),
         "exit_code": meta.get("exit_code"),
     }
+    if meta.get("worktree"):
+        view["worktree"] = meta["worktree"]
+    if meta.get("changes"):
+        view["changes"] = meta["changes"]
     text, info = parse_output(path)
     view.update(info)
     if meta.get("error"):
         view["error"] = meta["error"]
+    if meta.get("status") == "running":
+        progress = parse_event_progress(path)
+        if progress:
+            view["progress"] = progress
     if not text and meta.get("status") != "done":
         text = log_tail(path)
     page = text[offset : offset + max_chars]
@@ -310,9 +419,16 @@ def task_view(cfg: dict[str, Any], task_id: str, offset: int = 0, max_chars: int
         "truncated": offset + len(page) < len(text),
     }
     if meta.get("status") == "running":
-        view["next"] = "Still running. Call delegate_check again with wait_seconds=25."
+        view["next"] = "Still running. Call delegate_check again with wait_seconds=15."
+    elif meta.get("status") == "done" and info.get("permission_denials"):
+        view["next"] = (
+            "The agent finished with permission denial(s); inspect permission_denials "
+            "and verify whether required commands actually ran."
+        )
     elif meta.get("status") == "done":
         view["next"] = "The agent reports success. Verify the changes yourself before telling the user."
+    elif meta.get("status") == "cancelled":
+        view["next"] = "The task was cancelled. Inspect changes in cwd before starting a new task."
     else:
         view["next"] = "Tell the user what failed; retry only after they agree on a changed brief."
     return view
@@ -338,6 +454,104 @@ def resolve_cwd(cfg: dict[str, Any], cwd: str) -> Path:
             f"'{path}' is outside the directories open for delegation: {[str(root) for root in allowed]}"
         )
     return path
+
+
+def _git_run(cwd: Path, args: list[str], timeout: int = 10) -> subprocess.CompletedProcess[str] | None:
+    try:
+        return subprocess.run(
+            ["git", "-C", str(cwd), *args],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            stdin=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def git_toplevel(cwd: Path) -> Path | None:
+    proc = _git_run(cwd, ["rev-parse", "--show-toplevel"], timeout=5)
+    if proc and proc.returncode == 0 and proc.stdout.strip():
+        return Path(proc.stdout.strip()).resolve()
+    return None
+
+
+def git_head(cwd: Path) -> str:
+    proc = _git_run(cwd, ["rev-parse", "HEAD"], timeout=5)
+    if proc and proc.returncode == 0:
+        return proc.stdout.strip()
+    return ""
+
+
+def capture_git_changes(cwd: Path, head_before: str | None) -> dict[str, Any] | None:
+    """Collect a concise git summary (commits, dirty files, diff --stat) for cwd."""
+    if git_toplevel(cwd) is None:
+        return None
+    head_after = git_head(cwd)
+    commits_made = 0
+    if head_before and head_after and head_before != head_after:
+        rev = _git_run(cwd, ["rev-list", "--count", f"{head_before}..{head_after}"], timeout=5)
+        if rev and rev.returncode == 0 and rev.stdout.strip().isdigit():
+            commits_made = int(rev.stdout.strip())
+    status_proc = _git_run(cwd, ["status", "--short"], timeout=10)
+    dirty_lines = [line for line in (status_proc.stdout.splitlines() if status_proc and status_proc.returncode == 0 else []) if line.strip()]
+    diff_args = ["diff", "--stat", head_before] if (head_before and commits_made > 0) else ["diff", "--stat"]
+    diff_proc = _git_run(cwd, diff_args, timeout=10)
+    diff_stat = (diff_proc.stdout.strip() if diff_proc and diff_proc.returncode == 0 else "")[:2000]
+    return {
+        "head_before": head_before or "",
+        "head_after": head_after,
+        "commits_made": commits_made,
+        "dirty_count": len(dirty_lines),
+        "dirty_files": dirty_lines[:50],
+        "diff_stat": diff_stat,
+    }
+
+
+def create_worktree(cwd: Path, task_id: str, allowed_dirs: list[Path]) -> dict[str, str]:
+    toplevel = workspace_git_root(cwd, allowed_dirs)
+    if toplevel is None:
+        raise Refused("worktree=True requires cwd to be inside a git repository.")
+    branch = f"gdm/{task_id}"
+    wt_path = toplevel / ".trees" / f"gdm-{task_id}"
+    wt_path.parent.mkdir(parents=True, exist_ok=True)
+    proc = _git_run(toplevel, ["worktree", "add", "-b", branch, str(wt_path)], timeout=30)
+    if not proc or proc.returncode != 0:
+        detail = " ".join(((proc.stderr or proc.stdout) if proc else "timeout").split())[-300:]
+        raise Refused(f"could not create git worktree: {detail}")
+    return {"path": str(wt_path.resolve()), "branch": branch, "source_repo": str(toplevel)}
+
+
+def cleanup_worktree(wt_info: dict[str, str]) -> None:
+    source = Path(wt_info["source_repo"])
+    _git_run(source, ["worktree", "remove", "--force", wt_info["path"]], timeout=15)
+    _git_run(source, ["branch", "-D", wt_info["branch"]], timeout=10)
+
+
+def workspace_git_root(cwd: Path, allowed_dirs: list[Path]) -> Path | None:
+    """The working-tree root for cwd, but only when that root is itself open for delegation.
+
+    A directory that merely lives inside some enclosing checkout (for example a
+    scratch dir under a project) is not a shared workspace: treating its outer repo
+    as the root would block unrelated directories and let worktree=True write
+    outside the allowlist.
+    """
+    top = git_toplevel(cwd)
+    if top is None:
+        return None
+    roots = [p.resolve() for p in allowed_dirs]
+    return top if any(is_under(top, root) for root in roots) else None
+
+
+def workspace_lock_key(cwd: Path, allowed_dirs: list[Path]) -> str:
+    """Return the git working-tree root for cwd, or resolved cwd if not an open repo.
+
+    Subdirectories of the same repo share a lock key so two tasks cannot stomp on
+    one another, while separate git worktrees have distinct toplevel paths and
+    remain free to run in parallel.
+    """
+    top = workspace_git_root(cwd, allowed_dirs)
+    return str(top) if top is not None else str(cwd.resolve())
 
 
 def resolve_role(cfg: dict[str, Any], role: str, cwd: Path) -> dict[str, Any]:
@@ -435,6 +649,7 @@ def start_task(
     cwd: str,
     timeout_seconds: int | None = None,
     resume_task: str | None = None,
+    worktree: bool = False,
 ) -> dict[str, Any]:
     cfg = load_config()
     if role not in cfg["allowed_roles"]:
@@ -442,6 +657,8 @@ def start_task(
             f"Role '{role}' is not open to Gemini. Open roles: {cfg['allowed_roles']} "
             "(add more in allowed_roles in config.json)."
         )
+    if worktree and resume_task:
+        raise Refused("Cannot combine worktree=True with resume_task; pass the existing worktree path as cwd instead.")
     path = resolve_cwd(cfg, cwd)
     brief = (brief or "").strip()
     if not brief or len(brief) > cfg["max_brief_chars"]:
@@ -452,17 +669,35 @@ def start_task(
 
     with _spawned_lock:
         running = running_tasks(cfg)
-        if any(task.get("cwd") == str(path) for task in running):
-            raise Refused(f"A task is already running in {path}; wait for it to finish (delegate_list shows it).")
         if len(running) >= cfg["max_concurrent"]:
             raise Refused(
                 f"{len(running)} task(s) are already running (limit {cfg['max_concurrent']}); "
                 "wait for one to finish."
             )
+        task_id = f"{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:8]}"
+        wt_info: dict[str, str] | None = None
+        if worktree:
+            wt_info = create_worktree(path, task_id, cfg["allowed_dirs"])
+            run_cwd = Path(wt_info["path"])
+            lock_key = str(run_cwd)
+            git_root = workspace_git_root(run_cwd, cfg["allowed_dirs"])
+        else:
+            run_cwd = path
+            git_root = workspace_git_root(path, cfg["allowed_dirs"])
+            lock_key = str(git_root) if git_root is not None else str(path.resolve())
+            for task in running:
+                task_key = task.get("lock_key") or (
+                    workspace_lock_key(Path(task["cwd"]), cfg["allowed_dirs"]) if task.get("cwd") else ""
+                )
+                if task_key == lock_key:
+                    raise Refused(
+                        f"A task is already running in {lock_key} (cwd: {task.get('cwd')}); "
+                        "wait for it to finish (delegate_list shows it)."
+                    )
         prune(cfg)
 
-        task_id = f"{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:8]}"
         task_dir = cfg["state_dir"] / task_id
+        head_before = git_head(git_root) if git_root is not None else ""
         try:
             cfg["state_dir"].mkdir(mode=0o700, parents=True, exist_ok=True)
             task_dir.mkdir(mode=0o700)
@@ -471,14 +706,19 @@ def start_task(
             meta: dict[str, Any] = {
                 "role": role,
                 "title": title.strip(),
-                "cwd": str(path),
+                "cwd": str(run_cwd),
+                "lock_key": lock_key,
+                "git_root": str(git_root) if git_root is not None else "",
+                "git_head_before": head_before,
                 "status": "running",
                 "created_at": time.time(),
                 "started_at": time.time(),
                 "timeout_seconds": timeout,
                 "resumes": resume_task or "",
-                "command": delegate_command(cfg, role, path, task_dir, timeout, session_id),
+                "command": delegate_command(cfg, role, run_cwd, task_dir, timeout, session_id),
             }
+            if wt_info:
+                meta["worktree"] = wt_info
             write_meta(task_dir, meta)
             with open(task_dir / "runner.log", "ab") as runner_log:
                 proc = subprocess.Popen(
@@ -493,20 +733,25 @@ def start_task(
             _spawned.append(proc)
         except OSError as exc:
             shutil.rmtree(task_dir, ignore_errors=True)
+            if wt_info:
+                cleanup_worktree(wt_info)
             raise Refused(f"could not start the runner: {exc}.{SANDBOX_HINT}") from None
         update_meta(task_dir, pid=proc.pid)
 
-    log(f"started {task_id} role={role} target={target['harness']}:{target['model']} cwd={path}")
-    return {
+    log(f"started {task_id} role={role} target={target['harness']}:{target['model']} cwd={run_cwd}")
+    result: dict[str, Any] = {
         "task_id": task_id,
         "status": "running",
         "role": role,
         "target": target,
-        "cwd": str(path),
+        "cwd": str(run_cwd),
         "timeout_seconds": timeout,
         "brief_preview": brief[:500],
-        "next": f"Call delegate_check with task_id='{task_id}' and wait_seconds=25.",
+        "next": f"Call delegate_check with task_id='{task_id}' and wait_seconds=15.",
     }
+    if wt_info:
+        result["worktree"] = wt_info
+    return result
 
 
 def terminate_group(proc: subprocess.Popen) -> None:
@@ -521,6 +766,74 @@ def terminate_group(proc: subprocess.Popen) -> None:
             return
         except subprocess.TimeoutExpired:
             continue
+
+
+def terminate_pid_group(pid: int | None) -> None:
+    """Best-effort SIGTERM then SIGKILL for an external process group by pid."""
+    if not pid or pid == os.getpid():
+        return
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.killpg(pid, sig)
+        except ProcessLookupError:
+            return
+        except PermissionError:
+            try:
+                os.kill(pid, sig)
+            except OSError:
+                return
+        deadline = time.time() + KILL_GRACE_SECONDS
+        while time.time() < deadline:
+            if not pid_alive(pid):
+                return
+            time.sleep(0.1)
+
+
+def cancel_task(task_id: str) -> dict[str, Any]:
+    cfg = load_config()
+    path = task_path(cfg, task_id)
+    meta = refresh(path, read_meta(path))
+    if meta.get("status") != "running":
+        return {
+            "task_id": task_id,
+            "status": meta.get("status"),
+            "cancelled": False,
+            "message": f"Task is already {meta.get('status')}.",
+        }
+    # Mark cancelled before signalling so run_task's only_if_status='running' will not overwrite it.
+    meta = update_meta(
+        path,
+        only_if_status="running",
+        status="cancelled",
+        finished_at=time.time(),
+        error="cancelled by caller",
+    )
+    if meta.get("status") != "cancelled":
+        return {
+            "task_id": task_id,
+            "status": meta.get("status"),
+            "cancelled": False,
+            "message": f"Task finished before cancellation ({meta.get('status')}).",
+        }
+    terminate_pid_group(meta.get("child_pid"))
+    if meta.get("pid") and meta.get("pid") != meta.get("child_pid"):
+        terminate_pid_group(meta.get("pid"))
+    reap()
+    changes = (
+        capture_git_changes(Path(meta["git_root"]), meta.get("git_head_before")) if meta.get("git_root") else None
+    )
+    if changes is not None:
+        update_meta(path, changes=changes)
+    log(f"cancelled {task_id} cwd={meta.get('cwd')}")
+    result: dict[str, Any] = {
+        "task_id": task_id,
+        "status": "cancelled",
+        "cancelled": True,
+        "cwd": meta.get("cwd"),
+    }
+    if changes is not None:
+        result["changes"] = changes
+    return result
 
 
 def run_task(path: Path) -> int:
@@ -541,26 +854,30 @@ def run_task(path: Path) -> int:
         except OSError as exc:
             update_meta(path, status="failed", finished_at=time.time(), error=f"could not launch the delegate: {exc}")
             return 1
-        meta = update_meta(path, child_pid=child.pid)
+        meta = update_meta(path, pid=os.getpid(), child_pid=child.pid)
         try:
             code = child.wait(timeout=meta["timeout_seconds"])
         except subprocess.TimeoutExpired:
             terminate_group(child)
-            update_meta(
-                path,
-                only_if_status="running",
-                status="timeout",
-                finished_at=time.time(),
-                error=f"stopped after {meta['timeout_seconds']}s; its partial changes, if any, are still in the directory",
-            )
+            changes = capture_git_changes(Path(meta["git_root"]), meta.get("git_head_before")) if meta.get("git_root") else None
+            fields: dict[str, Any] = {
+                "status": "timeout",
+                "finished_at": time.time(),
+                "error": f"stopped after {meta['timeout_seconds']}s; its partial changes, if any, are still in the directory",
+            }
+            if changes is not None:
+                fields["changes"] = changes
+            update_meta(path, only_if_status="running", **fields)
             return 124
-        update_meta(
-            path,
-            only_if_status="running",
-            status="done" if code == 0 else "failed",
-            exit_code=code,
-            finished_at=time.time(),
-        )
+        changes = capture_git_changes(Path(meta["git_root"]), meta.get("git_head_before")) if meta.get("git_root") else None
+        fields = {
+            "status": "done" if code == 0 else "failed",
+            "exit_code": code,
+            "finished_at": time.time(),
+        }
+        if changes is not None:
+            fields["changes"] = changes
+        update_meta(path, only_if_status="running", **fields)
         return code
 
 
@@ -626,7 +943,7 @@ server = MCPServer(
     structured_output=True,
     annotations=ToolAnnotations(
         read_only_hint=False,
-        destructive_hint=True,
+        destructive_hint=False,
         idempotent_hint=False,
         open_world_hint=True,
     ),
@@ -655,8 +972,13 @@ def delegate_start(
         description="Task id of an earlier finished task whose agent session should be continued "
         "(same directory only). Omit to start a fresh session.",
     ),
+    worktree: bool = Field(
+        default=False,
+        description="When true and cwd is a git repo, create an isolated git worktree under "
+        "<repo>/.trees/gdm-<task_id> on branch gdm/<task_id> so the main working tree is untouched.",
+    ),
 ) -> dict[str, Any]:
-    return attempt(start_task, role, title, brief, cwd, timeout_seconds, resume_task)
+    return attempt(start_task, role, title, brief, cwd, timeout_seconds, resume_task, worktree)
 
 
 @server.tool(
@@ -670,16 +992,18 @@ def delegate_start(
     ),
     description=(
         "Get the status and output of a delegated task. It waits up to wait_seconds when the task is "
-        "still running, so call it with wait_seconds=25 instead of polling in a tight loop. "
+        "still running, so call it with wait_seconds=15 instead of polling in a tight loop. "
+        "While running, includes live progress parsed from the event stream when available; when "
+        "finished in a git repo, includes a structured 'changes' summary. "
         "Output is paged: while output.truncated is true, call again with "
         "offset = output.offset + output.returned_chars. When status is 'failed', read "
         "failed.attempts and failed.next and tell the user; do not retry in a loop. "
-        "When status is 'done', the agent only claims success: verify the changes yourself."
+        "When status is 'done', inspect permission_denials and changes to verify."
     ),
 )
 def delegate_check(
     task_id: str = Field(description="The task_id returned by delegate_start."),
-    wait_seconds: int = Field(default=20, description="How long to wait for a running task, at most 25."),
+    wait_seconds: int = Field(default=15, description="How long to wait for a running task, at most 15."),
     offset: int = Field(default=0, description="Character offset to continue reading a long output."),
     max_chars: int = Field(default=6000, description="Maximum characters of output to return."),
 ) -> dict[str, Any]:
@@ -703,6 +1027,24 @@ def delegate_check(
 )
 def delegate_list(limit: int = Field(default=10, description="How many tasks to return, at most 50.")) -> dict[str, Any]:
     return attempt(list_tasks, limit)
+
+
+@server.tool(
+    title="Cancel a running delegated task",
+    structured_output=True,
+    annotations=ToolAnnotations(
+        read_only_hint=False,
+        destructive_hint=True,
+        idempotent_hint=True,
+        open_world_hint=False,
+    ),
+    description=(
+        "Stop a currently running delegated task and its child processes immediately, mark it "
+        "cancelled, free the directory lock, and report any partial git changes left in cwd."
+    ),
+)
+def delegate_cancel(task_id: str = Field(description="The task_id of the running task to stop.")) -> dict[str, Any]:
+    return attempt(cancel_task, task_id)
 
 
 # --------------------------------------------------------------------------- entry points

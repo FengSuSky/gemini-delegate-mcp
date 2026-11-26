@@ -4,13 +4,14 @@
 Gemini 负责拆解和复盘，重活交给 `coder` 通道（Claude Code，走智谱 GLM Coding Plan），
 AGY 和 Claude 的额度都不动。
 
-## 它提供三个工具
+## 它提供四个工具
 
 | 工具 | 作用 | Gemini 侧的性质 |
 |---|---|---|
-| `delegate_start` | 把一份简报派给本地 agent，立即返回 `task_id` | 会改动文件，标记为破坏性操作 |
-| `delegate_check` | 查进度和结果；任务没完时最多等 25 秒 | 只读 |
+| `delegate_start` | 把一份简报派给本地 agent，立即返回 `task_id`（支持可选 `worktree=true` 自动隔离） | 写操作，默认 `destructiveHint=false` 避免重复弹窗，安全由先审简报与白名单把关 |
+| `delegate_check` | 查进度和结果（每次最多等 15 秒避免客户端超时）；运行中解析 `out.json.events.jsonl` 实时进度，结束时附带结构化 Git `changes` 摘要 | 只读 |
 | `delegate_list` | 列出最近的任务 | 只读 |
+| `delegate_cancel` | 立即终止运行中的任务及子进程组，释放目录锁并汇报已产生的 Git 改动 | 会终止进程，标记为破坏性操作 |
 
 Gemini 客户端单次工具调用约 30 秒就会超时，所以任务被拆成“启动 + 轮询”两步：
 启动交给一个独立的脱离进程去跑，状态全部落在 `tasks/<task_id>/` 下。
