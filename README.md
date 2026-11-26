@@ -41,7 +41,14 @@ Gemini 客户端单次工具调用约 30 秒就会超时，所以任务被拆成
 
 ## 接入 Gemini
 
-1. **打开一个目录。** 编辑 `config.json` 的 `allowed_dirs`，例如：
+1. **生成本机配置。** 仓库里只带示例，`config.json` 属于本机文件（已加入 `.gitignore`）：
+
+   ```bash
+   cd ~/work/gemini-delegate-mcp
+   cp config.example.json config.json
+   ```
+
+2. **打开一个目录。** 编辑 `config.json` 的 `allowed_dirs`，例如：
 
    ```json
    "allowed_dirs": ["/Users/you/work/some-repo"]
@@ -49,13 +56,13 @@ Gemini 客户端单次工具调用约 30 秒就会超时，所以任务被拆成
 
    建议只放 git 仓库，这样改坏了能回退。
 
-2. **取出要填的命令，并顺手校验配置：**
+3. **取出要填的命令，并顺手校验配置：**
 
    ```bash
    ~/work/gemini-delegate-mcp/.venv/bin/python ~/work/gemini-delegate-mcp/server.py --check-config
    ```
 
-3. **在 Gemini App 里添加本地 MCP 服务**（设置 → Connectors → 自定义应用 → 添加）：
+4. **在 Gemini App 里添加本地 MCP 服务**（设置 → Connectors → 自定义应用 → 添加）：
 
    | 字段 | 填写内容 |
    |---|---|
@@ -67,9 +74,9 @@ Gemini 客户端单次工具调用约 30 秒就会超时，所以任务被拆成
    界面文案随版本变化，以上是从 v1.150.3 的安装包里读到的标签。添加时 Gemini 会实际拉起一次服务做校验，
    不勾“完全访问文件”可能直接失败。
 
-4. **把第 1 步的目录也加为 Connected folder。** Gemini 自己的文件工具只能看这些目录，两边要一致。
+5. **把第 2 步的目录也加为 Connected folder。** Gemini 自己的文件工具只能看这些目录，两边要一致。
 
-5. **第一次对话时允许联网。** Claude Code 要访问模型端点。Gemini 会问“本次对话允许联网”还是“始终允许”。
+6. **第一次对话时允许联网。** Claude Code 要访问模型端点。Gemini 会问“本次对话允许联网”还是“始终允许”。
 
 ## 第一次验证
 
