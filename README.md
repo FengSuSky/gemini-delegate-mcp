@@ -17,6 +17,20 @@ Gemini 客户端单次工具调用约 30 秒就会超时，所以任务被拆成
 启动交给一个独立的脱离进程去跑，状态全部落在 `tasks/<task_id>/` 下。
 即使 Gemini 中途重启了 MCP 进程，`delegate_check` 照样能查到。
 
+## 完成标记（/tmp）
+
+任务进入终态时，服务会在 `/tmp/gemini-delegate-status/<task_id>.done` 留下一个单行标记，
+内容只有 `done`、`failed`、`cancelled` 或 `lost` 之一。主会话可以在任意对话里直接读这个文件，
+不必轮询 `delegate_check`，也不用挂载本仓库目录，最长可静默等待数百秒。
+
+- **写法**：先在同一目录写入临时文件，再用 `os.replace` 原子替换成 `.done`，权限 `0o644`；
+  目录不存在时自动创建。不会写入简报、路径或其他内容。
+- **时机**：后台 runner 落盘 `done` / `failed`、`delegate_cancel` 取消运行中任务、
+  `delegate_check` / `delegate_list` 判定任务 `lost` 时写入。超时（`timeout`）同属终态，标记为 `failed`。
+- **清理**：按 `retention_days` 删除过期任务目录时，一并删除对应的标记文件。
+- **隔离**：设置环境变量 `GEMINI_DELEGATE_STATUS_DIR` 可改标记目录（单元测试用它避免污染真实 `/tmp`）。
+- **容错**：创建、写入、删除标记的 `OSError` 只记日志，不会影响任务状态或 MCP 工具的返回。
+
 ## 先读这一节：安全模型
 
 在 Gemini 里给这个服务打开“完全访问文件”和“联网”之后，**约束它的就不再是 Gemini 的沙盒，而是本服务的白名单**。
@@ -154,4 +168,4 @@ cd ~/work/gemini-delegate-mcp
 ## 停用
 
 在 Gemini 里删除这个 MCP 服务即可。要彻底移除，再删掉 `~/work/gemini-delegate-mcp` 目录；
-它没有在别处留下任何东西。
+任务结束时留下的完成标记在 `/tmp/gemini-delegate-status/`，一并删除即可。

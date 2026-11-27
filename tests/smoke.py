@@ -47,7 +47,14 @@ def payload(result):
 
 async def connect(config: Path):
     params = StdioServerParameters(
-        command=str(PYTHON), args=[str(SERVER)], env={**GUI_ENV, "GDM_CONFIG": str(config), "STUB_SLEEP": "2"}
+        command=str(PYTHON),
+        args=[str(SERVER)],
+        env={
+            **GUI_ENV,
+            "GDM_CONFIG": str(config),
+            "GEMINI_DELEGATE_STATUS_DIR": str(config.parent / "status"),
+            "STUB_SLEEP": "2",
+        },
     )
     return stdio_client(params)
 
@@ -122,6 +129,12 @@ async def main() -> None:
                 assert done["status"] == "done", done
                 assert done["output"]["text"] == START["brief"], done
                 assert done["session_id"] == "stub-session-123", done
+
+                marker = root / "status" / f"{started['task_id']}.done"
+                deadline = time.monotonic() + 5
+                while not marker.is_file() and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                assert marker.read_text(encoding="utf-8") == "done", marker
 
                 listed = payload(await session.call_tool("delegate_list", {}))
                 assert [task["task_id"] for task in listed["tasks"]] == [started["task_id"]], listed

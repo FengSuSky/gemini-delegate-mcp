@@ -50,6 +50,11 @@ STARTUP_GRACE_SECONDS = 5
 LOST_AFTER_SECONDS = 120
 MAX_WAIT_SECONDS = 15
 SANDBOX_HINT = " (in the Gemini app, turn on 'Allow full file access' for this MCP server)"
+# Terminal completions are mirrored under /tmp so a read-only main session can
+# see them without polling this server or mounting the task directory.
+STATUS_DIR_ENV = "GEMINI_DELEGATE_STATUS_DIR"
+DEFAULT_STATUS_DIR = "/tmp/gemini-delegate-status"
+TERMINAL_STATUSES = ("done", "failed", "cancelled", "lost")
 
 DEFAULTS: dict[str, Any] = {
     "allowed_dirs": [],
@@ -203,6 +208,40 @@ def update_meta(path: Path, only_if_status: str | None = None, **fields: Any) ->
         return meta
 
 
+# ------------------------------------------------------------------ completion markers
+
+
+def status_dir() -> Path:
+    return Path(os.environ.get(STATUS_DIR_ENV) or DEFAULT_STATUS_DIR)
+
+
+def write_done_marker(task_id: str, status: str) -> None:
+    """Best-effort atomic marker; /tmp I/O errors must never affect the task."""
+    if status not in TERMINAL_STATUSES:
+        return
+    directory = status_dir()
+    tmp = directory / f".{task_id}.{os.getpid()}.{threading.get_ident()}.tmp"
+    try:
+        directory.mkdir(mode=0o755, parents=True, exist_ok=True)
+        tmp.write_text(status, encoding="utf-8")
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, directory / f"{task_id}.done")
+    except OSError as exc:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        log(f"completion marker for {task_id} not written: {exc}")
+
+
+def remove_done_marker(task_id: str) -> None:
+    """Best-effort removal, used when a task directory is pruned."""
+    try:
+        (status_dir() / f"{task_id}.done").unlink(missing_ok=True)
+    except OSError as exc:
+        log(f"completion marker for {task_id} not removed: {exc}")
+
+
 def iso(stamp: float) -> str:
     return datetime.fromtimestamp(stamp, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -237,13 +276,16 @@ def refresh(path: Path, meta: dict[str, Any]) -> dict[str, Any]:
     deadline = started_at + meta.get("timeout_seconds", 0) + LOST_AFTER_SECONDS
     if now < deadline and pid_alive(meta.get("pid")):
         return meta
-    return update_meta(
+    updated = update_meta(
         path,
         only_if_status="running",
         status="lost",
         finished_at=now,
         error="the runner stopped without reporting; the task outcome is unknown",
     )
+    if updated.get("status") == "lost":
+        write_done_marker(path.name, "lost")
+    return updated
 
 
 def running_tasks(cfg: dict[str, Any]) -> list[dict[str, Any]]:
@@ -255,6 +297,7 @@ def prune(cfg: dict[str, Any]) -> None:
     for path, meta in task_dirs(cfg):
         if meta.get("status") != "running" and (meta.get("created_at") or 0) < cutoff:
             shutil.rmtree(path, ignore_errors=True)
+            remove_done_marker(path.name)
 
 
 # --------------------------------------------------------------------------- results
@@ -815,6 +858,7 @@ def cancel_task(task_id: str) -> dict[str, Any]:
             "cancelled": False,
             "message": f"Task finished before cancellation ({meta.get('status')}).",
         }
+    write_done_marker(task_id, "cancelled")
     terminate_pid_group(meta.get("child_pid"))
     if meta.get("pid") and meta.get("pid") != meta.get("child_pid"):
         terminate_pid_group(meta.get("pid"))
@@ -853,6 +897,7 @@ def run_task(path: Path) -> int:
             )
         except OSError as exc:
             update_meta(path, status="failed", finished_at=time.time(), error=f"could not launch the delegate: {exc}")
+            write_done_marker(path.name, "failed")
             return 1
         meta = update_meta(path, pid=os.getpid(), child_pid=child.pid)
         try:
@@ -867,7 +912,9 @@ def run_task(path: Path) -> int:
             }
             if changes is not None:
                 fields["changes"] = changes
-            update_meta(path, only_if_status="running", **fields)
+            updated = update_meta(path, only_if_status="running", **fields)
+            if updated.get("status") == "timeout":
+                write_done_marker(path.name, "failed")
             return 124
         changes = capture_git_changes(Path(meta["git_root"]), meta.get("git_head_before")) if meta.get("git_root") else None
         fields = {
@@ -877,7 +924,9 @@ def run_task(path: Path) -> int:
         }
         if changes is not None:
             fields["changes"] = changes
-        update_meta(path, only_if_status="running", **fields)
+        updated = update_meta(path, only_if_status="running", **fields)
+        if updated.get("status") in ("done", "failed"):
+            write_done_marker(path.name, updated["status"])
         return code
 
 

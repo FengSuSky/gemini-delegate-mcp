@@ -35,6 +35,7 @@ class Base(unittest.TestCase):
         self.outside = self.root / "outside"
         self.outside.mkdir()
         self.state = self.root / "state"
+        self.status_dir = self.root / "status"
         self.cfg_path = self.root / "config.json"
         self.cfg = {
             "allowed_dirs": [str(self.work)],
@@ -53,9 +54,12 @@ class Base(unittest.TestCase):
             "state_dir": str(self.state),
         }
         self.save_config()
-        self.saved_env = {key: os.environ.get(key) for key in ("GDM_CONFIG", "STUB_SLEEP")}
+        self.saved_env = {
+            key: os.environ.get(key) for key in ("GDM_CONFIG", "STUB_SLEEP", "GEMINI_DELEGATE_STATUS_DIR")
+        }
         self.started = []
         os.environ["GDM_CONFIG"] = str(self.cfg_path)
+        os.environ["GEMINI_DELEGATE_STATUS_DIR"] = str(self.status_dir)
 
     def tearDown(self):
         try:
@@ -381,6 +385,83 @@ class Recovery(Base):
         tasks = server.delegate_list(limit=5)["tasks"]
         self.assertEqual([task["task_id"] for task in tasks], [second, first])
         self.assertFalse(old.exists())
+
+
+class CompletionMarkers(Base):
+    """Each terminal state leaves one status word under the status dir for the main session."""
+
+    def assert_marker(self, task_id, status):
+        marker = self.status_dir / f"{task_id}.done"
+        deadline = time.time() + 10
+        while time.time() < deadline and not marker.is_file():
+            time.sleep(0.05)
+        self.assertTrue(marker.is_file(), f"no completion marker for {task_id}")
+        self.assertEqual(marker.read_text(encoding="utf-8"), status)
+        self.assertEqual(marker.stat().st_mode & 0o777, 0o644)
+        leftovers = [path.name for path in self.status_dir.iterdir() if path.name.endswith(".tmp")]
+        self.assertEqual(leftovers, [])
+
+    def test_done_and_failed_tasks_write_a_marker(self):
+        done = self.start()["task_id"]
+        self.wait_finished(done)
+        self.assert_marker(done, "done")
+        failed = self.start(role="fail")["task_id"]
+        self.wait_finished(failed)
+        self.assert_marker(failed, "failed")
+
+    def test_cancelling_a_running_task_writes_cancelled(self):
+        task_id = self.start(role="hang", timeout_seconds=60)["task_id"]
+        time.sleep(0.6)
+        self.assertEqual(server.delegate_cancel(task_id=task_id)["status"], "cancelled")
+        self.assert_marker(task_id, "cancelled")
+
+    def test_a_lost_task_writes_lost(self):
+        dead = subprocess.Popen(["/usr/bin/true"])
+        dead.wait()
+        task_id = self.write_running_task(pid=dead.pid)
+        self.assertEqual(server.task_view(server.load_config(), task_id)["status"], "lost")
+        self.assert_marker(task_id, "lost")
+
+    def test_pruning_removes_the_marker(self):
+        task_id = "20250101T000000Z-00000000"
+        path = self.state / task_id
+        path.mkdir(parents=True)
+        old = time.time() - 3 * 86400
+        server.write_meta(path, {"status": "done", "created_at": old, "started_at": old})
+        server.write_done_marker(task_id, "done")
+        self.save_config(retention_days=1)
+        server.delegate_list(limit=50)
+        self.assertFalse(path.exists())
+        self.assertFalse((self.status_dir / f"{task_id}.done").exists())
+
+    def test_marker_io_errors_do_not_break_the_task(self):
+        blocker = self.root / "blocker"
+        blocker.write_text("not a directory", encoding="utf-8")
+        os.environ["GEMINI_DELEGATE_STATUS_DIR"] = str(blocker / "status")
+        server.write_done_marker("20260101T000000Z-00000000", "done")
+        server.remove_done_marker("20260101T000000Z-00000000")
+        task_id = self.start()["task_id"]
+        self.assertEqual(self.wait_finished(task_id)["status"], "done")
+
+    def write_running_task(self, pid):
+        task_id = "20260101T000000Z-00000000"
+        path = self.state / task_id
+        path.mkdir(parents=True)
+        now = time.time()
+        server.write_meta(
+            path,
+            {
+                "role": "coder",
+                "title": "orphan",
+                "cwd": str(self.work),
+                "status": "running",
+                "created_at": now,
+                "started_at": now,
+                "timeout_seconds": 60,
+                "pid": pid,
+            },
+        )
+        return task_id
 
 
 class Tools(Base):
