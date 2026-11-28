@@ -138,9 +138,10 @@ Gemini 客户端单次工具调用约 30 秒就会超时，所以任务被拆成
   `tasks/<task_id>/out.json`，过程日志在同目录的 `runner.log`。
 - **任务卡在 running**：运行中的进程超过时限仍未结束，会被标记为 `lost`。
 - **测试命令被拒绝**（结果里有 `permission_denials`，或 agent 回报“被权限系统拦截”）：检查
-  `~/.agents/skills/multi-agent-delegation/scripts/run_delegate.sh` 是否给每个前缀生成了独立的 `Bash(<前缀>:*)` 规则。
-  它曾把多条规则拼成 `Bash(a:*,b:*)`，Claude Code 不会在括号内按逗号拆分，结果一条都匹配不上。
-  换用或升级这个技能后要留意这个问题是否复现。
+  `run_delegate.sh` 是否给每个前缀生成了独立的 `Bash(<前缀>:*)` 规则。
+  它曾把多条规则拼成 `Bash(a:*,b:*)`，Claude Code 不会在括号内按逗号拆分，结果一条都匹配不上；
+  另注意 `uv` 项目和需要委派推送的仓库需在 `test_cmd` 中包含 `uv`、`git push`，且不要用 `cd ... && ...` 复合命令绕过前缀匹配。
+- **第三方模型（如 GLM）提前失败并报 `[claude-code:unrecognized_model]`**：这只是 Claude Code CLI 内置计价表不认识模型名时的 stderr 警告；真实原因常是按默认美元单价估算出虚拟费用并撞上 `DELEGATE_DEFAULT_MAX_BUDGET=1.00`（见 `out.json` 的 `terminal_reason` / `errors`）。在 `multi-agent-delegation-kit` 或项目级 `.agents/delegation/config.env` 中设置 `DELEGATE_DEFAULT_MAX_BUDGET=none` 即可取消虚拟费用截断。
 
 ## 测试
 

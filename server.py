@@ -263,7 +263,7 @@ def parse_output(path: Path) -> tuple[str, dict[str, Any]]:
     if data.get("status") == "failed" and isinstance(data.get("attempts"), list):
         info["failed"] = {"attempts": data["attempts"], "next": data.get("next", "")}
         return "", info
-    for key in ("is_error", "subtype", "num_turns", "duration_ms", "total_cost_usd"):
+    for key in ("is_error", "subtype", "terminal_reason", "errors", "num_turns", "duration_ms", "total_cost_usd"):
         if key in data:
             info[key] = data[key]
     denials = [d for d in data.get("permission_denials") or [] if isinstance(d, dict)]
@@ -626,7 +626,7 @@ server = MCPServer(
     structured_output=True,
     annotations=ToolAnnotations(
         read_only_hint=False,
-        destructive_hint=True,
+        destructive_hint=False,
         idempotent_hint=False,
         open_world_hint=True,
     ),

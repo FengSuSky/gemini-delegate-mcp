@@ -57,14 +57,15 @@ class Base(unittest.TestCase):
         os.environ["GDM_CONFIG"] = str(self.cfg_path)
 
     def tearDown(self):
+        # This test's own store only: load_config() may be broken by the test, or point at the real tasks.
+        deadline = time.time() + 20
+        while server.running_tasks({"state_dir": self.state}) and time.time() < deadline:
+            time.sleep(0.2)
         for key, value in self.saved_env.items():
             if value is None:
                 os.environ.pop(key, None)
             else:
                 os.environ[key] = value
-        deadline = time.time() + 20
-        while server.running_tasks(server.load_config()) and time.time() < deadline:
-            time.sleep(0.2)
         shutil.rmtree(self.root, ignore_errors=True)
 
     def save_config(self, **overrides):
@@ -402,6 +403,40 @@ class Tools(Base):
         again = server.wait_for_task(task_id, wait_seconds=25, offset=0, max_chars=100)
         self.assertEqual(again["status"], "done")
         self.assertLess(time.time() - began, 1)
+
+
+class ParseOutput(unittest.TestCase):
+    """The harness result JSON read directly: a diagnostic must not be dropped on the way out."""
+
+    def parse(self, payload):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            (path / "out.json").write_text(json.dumps(payload), encoding="utf-8")
+            return server.parse_output(path)
+
+    def test_terminal_reason_and_errors_are_surfaced(self):
+        # is_error can still be false: the reason lives only in these two keys.
+        errors = ["[claude-code:unrecognized_model] glm-x is not in the built-in price table"]
+        text, info = self.parse(
+            {
+                "type": "result",
+                "subtype": "success",
+                "is_error": False,
+                "terminal_reason": "error",
+                "errors": errors,
+                "num_turns": 1,
+                "session_id": "stub-session-123",
+                "result": "## Goal\ndo the thing",
+            }
+        )
+        self.assertEqual(text, "## Goal\ndo the thing")
+        self.assertFalse(info["is_error"])
+        self.assertEqual(info["terminal_reason"], "error")
+        self.assertEqual(info["errors"], errors)
+
+    def test_keys_the_harness_did_not_send_are_not_invented(self):
+        _, info = self.parse({"type": "result", "subtype": "success", "is_error": False, "result": "ok"})
+        self.assertEqual(info, {"subtype": "success", "is_error": False})
 
 
 if __name__ == "__main__":
