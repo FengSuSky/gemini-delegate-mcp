@@ -3,8 +3,13 @@
 #
 #   --role coder      succeed after ${STUB_SLEEP:-1}s with a Claude-Code-shaped result
 #   --role fail       write a run_delegate.sh failure report and exit 1
-#   --role hang       spawn a grandchild and sleep, to exercise the timeout kill
+#   --role hang       spawn a grandchild (its pid in <out>.grandchild.pid) and sleep, to exercise the
+#                     timeout and cancel kills
 #   --resolve-only    answer with a fixed target
+#
+#   STUB_SLEEP    seconds the coder role works before writing its result
+#   STUB_OUTCOME  when set, the result ends with "STATUS: <value>" (try "Partial" or "**blocked**")
+#   STUB_EVENTS   "0" writes no event stream (the claude harness streams one, agy does not)
 set -euo pipefail
 
 role=""
@@ -13,7 +18,10 @@ out=""
 fallback=""
 test_cmd=""
 resume=""
+session_id=""
 keep="0"
+no_skills="0"
+strict_mcp="0"
 resolve=""
 
 while [[ $# -gt 0 ]]; do
@@ -23,8 +31,11 @@ while [[ $# -gt 0 ]]; do
     --brief) brief="$2"; shift 2 ;;
     --out) out="$2"; shift 2 ;;
     --timeout) shift 2 ;;
-    --resume) resume="$2"; shift 2 ;;
+    --resume) resume="$2"; keep="1"; shift 2 ;;
     --keep-session) keep="1"; shift 1 ;;
+    --session-id) session_id="$2"; keep="1"; shift 2 ;;
+    --no-skills) no_skills="1"; shift 1 ;;
+    --strict-mcp) strict_mcp="1"; shift 1 ;;
     --fallback) fallback="$2"; shift 2 ;;
     --test-cmd) test_cmd="$2"; shift 2 ;;
     --resolve-only) resolve="1"; shift 1 ;;
@@ -37,9 +48,10 @@ if [[ -n "$resolve" ]]; then
   exit 0
 fi
 
-printf 'role=%s\nfallback=%s\ntest_cmd=%s\nresume=%s\nkeep=%s\nbrief_bytes=%s\n' \
-  "$role" "${fallback:-<unset>}" "${test_cmd:-<unset>}" "${resume:-}" "$keep" "$(wc -c < "$brief" | tr -d ' ')" \
-  > "$(dirname "$out")/stub-args.txt"
+task_dir="$(dirname "$out")"
+printf 'role=%s\nfallback=%s\ntest_cmd=%s\nresume=%s\nsession_id=%s\nkeep=%s\nno_skills=%s\nstrict_mcp=%s\nbrief_bytes=%s\n' \
+  "$role" "${fallback:-<unset>}" "${test_cmd:-<unset>}" "${resume:-}" "${session_id:-}" "$keep" "$no_skills" "$strict_mcp" \
+  "$(wc -c < "$brief" | tr -d ' ')" > "${task_dir}/stub-args.txt"
 echo "stub delegate stderr noise" >&2
 
 case "$role" in
@@ -51,10 +63,28 @@ JSON
     ;;
   hang)
     sleep 3007 &
+    echo $! > "${out}.grandchild.pid"  # what a timeout or cancel must take down with the rest
     sleep 600
     ;;
 esac
 
+# The claude harness streams its tool calls next to the result file. The last line is cut short
+# on purpose, the way one still being written would be.
+if [[ "${STUB_EVENTS:-1}" != "0" ]]; then
+  cat > "${out}.events.jsonl" <<'JSON'
+{"type":"system","subtype":"init","session_id":"stub-session-123","tools":["Read","Edit","Bash"]}
+{"type":"assistant","message":{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"text","text":"Reading the code before   changing\nanything."}]}}
+{"type":"assistant","message":{"id":"msg_2","type":"message","role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"Read","input":{"file_path":"server.py"}}]}}
+{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"...the file, with the word \"assistant\" in it...","is_error":false}]}}
+{"type":"assistant","message":{"id":"msg_3","type":"message","role":"assistant","content":[{"type":"text","text":"Now the change itself."},{"type":"tool_use","id":"toolu_4","name":"Edit","input":{"file_path":"server.py","old_string":"a","new_string":"b"}}]}}
+JSON
+  printf '%s' '{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_5","name":"Bash","input":{"command":"npm' >> "${out}.events.jsonl"
+fi
+
 sleep "${STUB_SLEEP:-1}"
-printf '{"type":"result","subtype":"success","is_error":false,"num_turns":3,"duration_ms":1200,"total_cost_usd":0,"session_id":"stub-session-123","permission_denials":[],"result":"%s"}\n' \
-  "$(python3 -c 'import json, sys; print(json.dumps(sys.stdin.read())[1:-1], end="")' < "$brief")" > "$out"
+result="$(python3 -c 'import json, sys; print(json.dumps(sys.stdin.read())[1:-1], end="")' < "$brief")"
+if [[ -n "${STUB_OUTCOME:-}" ]]; then
+  result="${result}\\n\\nSTATUS: ${STUB_OUTCOME}"
+fi
+printf '{"type":"result","subtype":"success","is_error":false,"num_turns":3,"duration_ms":1200,"total_cost_usd":0,"session_id":"%s","permission_denials":[],"result":"%s"}\n' \
+  "${session_id:-${resume:-stub-session-123}}" "$result" > "$out"
