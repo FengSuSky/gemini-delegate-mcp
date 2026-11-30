@@ -6,7 +6,7 @@
   "default_timeout_seconds": 1800,
   "max_timeout_seconds": 3600,
   "max_brief_chars": 20000,
-  "test_cmd": "pytest,git status,git diff,git log,ls,wc",
+  "test_cmd": "pytest,uv,git status,git diff,git log,git add,git commit,git push,ls,wc",
   "allow_fallback": false,
   "keep_session": true,
   "retention_days": 14,

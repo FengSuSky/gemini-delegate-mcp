@@ -3,6 +3,7 @@
 Run:  .venv/bin/python -m unittest discover -s tests -v
 """
 
+import asyncio
 import faulthandler
 import json
 import os
@@ -12,10 +13,11 @@ import sys
 import tempfile
 import time
 import unittest
+import uuid
 from pathlib import Path
 
 # A deadlock must fail with a stack dump, not block the run forever.
-faulthandler.dump_traceback_later(150, exit=True)
+faulthandler.dump_traceback_later(300, exit=True)
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
@@ -24,6 +26,16 @@ import server  # noqa: E402
 
 TMP_ROOT = HERE / ".tmp"  # under $HOME: delegation outside it is refused by design
 LONG_BRIEF = "line\n" * 400
+ORPHAN = "20260101T000000Z-00000000"
+ENV_KEYS = ("GDM_CONFIG", "GDM_STATUS_DIR", "GEMINI_DELEGATE_STATUS_DIR", "STUB_SLEEP", "STUB_OUTCOME", "STUB_EVENTS")
+# What the stub's event stream adds up to: two whole tool calls, a text block before each, and a
+# third line that is still being written.
+EXPECTED_PROGRESS = [
+    {"type": "text", "text": "Reading the code before changing anything."},
+    {"type": "tool_use", "name": "Read", "target": "server.py"},
+    {"type": "text", "text": "Now the change itself."},
+    {"type": "tool_use", "name": "Edit", "target": "server.py"},
+]
 
 
 class Base(unittest.TestCase):
@@ -35,7 +47,8 @@ class Base(unittest.TestCase):
         self.outside = self.root / "outside"
         self.outside.mkdir()
         self.state = self.root / "state"
-        self.status_dir = self.root / "status"
+        self.status = self.root / "status"  # the .done markers land here instead of /tmp
+        self.status_dir = self.status
         self.cfg_path = self.root / "config.json"
         self.cfg = {
             "allowed_dirs": [str(self.work)],
@@ -54,39 +67,24 @@ class Base(unittest.TestCase):
             "state_dir": str(self.state),
         }
         self.save_config()
-        self.saved_env = {
-            key: os.environ.get(key) for key in ("GDM_CONFIG", "STUB_SLEEP", "GEMINI_DELEGATE_STATUS_DIR")
-        }
-        self.started = []
+        self.saved_env = {key: os.environ.get(key) for key in ENV_KEYS}
         os.environ["GDM_CONFIG"] = str(self.cfg_path)
-        os.environ["GEMINI_DELEGATE_STATUS_DIR"] = str(self.status_dir)
+        os.environ["GDM_STATUS_DIR"] = str(self.status)
+        for key in ENV_KEYS[2:]:
+            os.environ.pop(key, None)
 
     def tearDown(self):
-        try:
-            # Wait with this test's own config: restore the env only afterwards, or
-            # load_config() would point at the real state dir and every test would
-            # idle for the full deadline.
-            deadline = time.time() + 20
-            while time.time() < deadline:
-                try:
-                    cfg = server.load_config()
-                except Exception:  # a test may deliberately corrupt its config
-                    break
-                running = [
-                    meta
-                    for path, meta in server.task_dirs(cfg)
-                    if path.name in self.started and server.refresh(path, meta).get("status") == "running"
-                ]
-                if not running:
-                    break
-                time.sleep(0.2)
-        finally:
-            for key, value in self.saved_env.items():
-                if value is None:
-                    os.environ.pop(key, None)
-                else:
-                    os.environ[key] = value
-            shutil.rmtree(self.root, ignore_errors=True)
+        # This test's own store only: load_config() may be broken by the test, or point at the real tasks.
+        for path, meta in server.task_dirs({"state_dir": self.state}):
+            if meta.get("status") == "running":  # a failed test must not leave a delegate sleeping on
+                for key in ("child_pid", "pid"):
+                    server.terminate_group(meta.get(key), lambda pid=meta.get(key): server.process_gone(pid))
+        for key, value in self.saved_env.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+        shutil.rmtree(self.root, ignore_errors=True)
 
     def save_config(self, **overrides):
         self.cfg.update(overrides)
@@ -95,24 +93,65 @@ class Base(unittest.TestCase):
     def start(self, **kwargs):
         request = {"role": "coder", "title": "stub task", "brief": "## Goal\ndo the thing", "cwd": str(self.work)}
         request.update(kwargs)
-        started = server.start_task(**request)
-        self.started.append(started["task_id"])
-        return started
+        return server.start_task(**request)
 
-    def wait_finished(self, task_id, timeout=30):
+    def wait_finished(self, task_id, timeout=30, marker=True):
+        """The final view, taken once the runner has also left its marker and usage line behind
+        (both follow the status change by a heartbeat)."""
         cfg = server.load_config()
         deadline = time.time() + timeout
         while time.time() < deadline:
             view = server.task_view(cfg, task_id)
-            if view["status"] != "running":
+            if view["status"] != "running" and self.usage_for(task_id) and (not marker or self.marker(task_id).is_file()):
                 return view
-            time.sleep(0.2)
-        self.fail(f"{task_id} is still running")
+            time.sleep(0.1)
+        self.fail(f"{task_id} did not finish cleanly")
+
+    def running_view(self, task_id, timeout=10):
+        """A view taken once the delegate has been launched, while the task is still running."""
+        cfg = server.load_config()
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if self.meta(task_id).get("child_pid"):
+                view = server.task_view(cfg, task_id)
+                self.assertEqual(view["status"], "running", view)
+                return view
+            time.sleep(0.05)
+        self.fail("the delegate was never launched")
+
+    def eventually(self, condition, timeout=10, message="condition was not met in time"):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            found = condition()
+            if found:
+                return found
+            time.sleep(0.1)
+        self.fail(message)
 
     def stub_args(self, task_id):
         """The command line the stub was given, as a dict."""
         text = (self.state / task_id / "stub-args.txt").read_text(encoding="utf-8")
         return dict(line.split("=", 1) for line in text.splitlines())
+
+    def meta(self, task_id):
+        return json.loads((self.state / task_id / "meta.json").read_text(encoding="utf-8"))
+
+    def marker(self, task_id):
+        return self.status / f"{task_id}.done"
+
+    def marker_status(self, task_id):
+        return json.loads(self.marker(task_id).read_text(encoding="utf-8"))["status"]
+
+    def usage_for(self, task_id):
+        return [row for row in server.read_usage(self.state) if row.get("task_id") == task_id]
+
+    def grandchild(self, task_id):
+        """The pid of the background sleep the hang role spawns, once the stub has written it.
+        (ps and pgrep are unavailable in a sandboxed session; kill(pid, 0) is not.)"""
+        try:
+            return int((self.state / task_id / "out.json.grandchild.pid").read_text(encoding="utf-8").strip())
+        except (OSError, ValueError):
+            return None
 
 
 class StartAndCheck(Base):
@@ -123,13 +162,17 @@ class StartAndCheck(Base):
         self.assertEqual(started["status"], "running")
         self.assertEqual(started["target"]["harness"], "stub")
         self.assertTrue(server.TASK_ID_RE.match(started["task_id"]))
+        self.assertEqual(started["session_id"], self.meta(started["task_id"])["session_id"])
 
         view = self.wait_finished(started["task_id"])
         self.assertEqual(view["status"], "done")
         self.assertEqual(view["exit_code"], 0)
-        self.assertEqual(view["session_id"], "stub-session-123")
+        self.assertEqual(view["session_id"], started["session_id"])
         self.assertEqual(view["output"]["text"], "## Goal\ndo the thing")
         self.assertFalse(view["output"]["truncated"])
+        self.assertNotIn("outcome", view)  # the agent ended without a STATUS line
+        self.assertNotIn("progress", view)
+        self.assertEqual(self.marker_status(started["task_id"]), "done")
 
     def test_brief_reaches_the_delegate_verbatim_without_fallback(self):
         brief = "## Goal\nit's \"quoted\" $(not expanded) `no command`\n\n尾行"
@@ -140,6 +183,7 @@ class StartAndCheck(Base):
         self.assertEqual(args["fallback"], "none")
         self.assertEqual(args["keep"], "1")
         self.assertEqual(args["resume"], "")
+        self.assertEqual(args["session_id"], self.meta(task_id)["session_id"])
         self.assertEqual(args["test_cmd"], "<unset>")
         self.assertEqual(json.loads((self.state / task_id / "meta.json").read_text())["status"], "done")
 
@@ -155,6 +199,15 @@ class StartAndCheck(Base):
         refused = server.delegate_start(role="coder", title="x", brief="b", cwd=str(self.work))
         self.assertEqual(refused["status"], "refused")
         self.assertIn("test_cmd must be a single line", refused["reason"])
+
+    def test_startup_trim_options_are_forwarded_only_when_asked(self):
+        plain = self.start()["task_id"]
+        self.wait_finished(plain)
+        trimmed = self.start(no_skills=True, strict_mcp=True)["task_id"]
+        self.wait_finished(trimmed)
+        self.assertEqual((self.stub_args(plain)["no_skills"], self.stub_args(plain)["strict_mcp"]), ("0", "0"))
+        args = self.stub_args(trimmed)
+        self.assertEqual((args["no_skills"], args["strict_mcp"]), ("1", "1"))
 
     def test_fallback_flag_follows_the_config(self):
         self.save_config(allow_fallback=True)
@@ -181,12 +234,15 @@ class StartAndCheck(Base):
         self.assertEqual(view["exit_code"], 1)
         self.assertEqual(view["failed"]["attempts"][0]["reason"], "quota or API error: 429")
         self.assertIn("Every channel failed", view["failed"]["next"])
+        self.assertEqual(self.marker_status(task_id), "failed")
 
     def test_a_task_past_its_deadline_is_stopped_with_its_children(self):
         task_id = self.start(role="hang", timeout_seconds=1)["task_id"]
         view = self.wait_finished(task_id, timeout=15)
         self.assertEqual(view["status"], "timeout")
-        self.assertNotIn("sleep 3007", subprocess.run(["pgrep", "-fl", "sleep 3007"], capture_output=True, text=True).stdout)
+        self.assertIsNotNone(self.grandchild(task_id), "the delegate never spawned its grandchild")
+        self.assertFalse(server.pid_alive(self.grandchild(task_id)), "the delegate's grandchild outlived the deadline")
+        self.assertEqual(self.marker_status(task_id), "timeout")
 
     def test_output_is_paged(self):
         task_id = self.start(brief=LONG_BRIEF)["task_id"]
@@ -202,18 +258,138 @@ class StartAndCheck(Base):
         self.assertEqual(rest["output"]["offset"], 50)
 
 
+class Progress(Base):
+    def test_a_running_task_shows_what_the_agent_is_doing(self):
+        os.environ["STUB_SLEEP"] = "4"
+        cfg = server.load_config()
+        task_id = self.start()["task_id"]
+        deadline, view = time.time() + 5, None
+        while time.time() < deadline and view is None:
+            current = server.task_view(cfg, task_id)
+            self.assertEqual(current["status"], "running", "the task finished before its event stream showed up")
+            if "progress" in current:
+                view = current
+            time.sleep(0.1)
+        self.assertIsNotNone(view, "the running task never reported progress")
+        self.assertEqual(view["progress"]["tool_calls"], 2)
+        self.assertEqual(view["progress"]["recent"], EXPECTED_PROGRESS)
+        self.assertEqual(view["progress"]["permission_denials"], 0)
+        self.assertIn("Read: server.py", view["progress"]["recent_tools"])
+        self.assertIn("2 tool call", view["next"])
+        self.assertEqual(self.wait_finished(task_id)["status"], "done")
+
+    def test_progress_counts_every_tool_call_and_keeps_the_last_ten(self):
+        task_id = self.start()["task_id"]
+        self.wait_finished(task_id)
+        events = self.state / task_id / "out.json.events.jsonl"
+        with open(events, "w", encoding="utf-8") as handle:
+            handle.write('{"type":"system","subtype":"init"}\n')
+            for n in range(12):
+                handle.write(
+                    json.dumps(
+                        {
+                            "type": "assistant",
+                            "message": {
+                                "content": [
+                                    {"type": "text", "text": f"  step {n}  \n done "},
+                                    {"type": "tool_use", "id": f"t{n}", "name": "Bash", "input": {"command": f"echo {n}"}},
+                                ]
+                            },
+                        }
+                    )
+                    + "\n"
+                )
+            handle.write('{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Edit"')  # still being written
+        progress = server.progress_tail(self.state / task_id)
+        self.assertEqual(progress["tool_calls"], 12)
+        self.assertEqual(len(progress["recent"]), 10)
+        self.assertEqual(
+            progress["recent"][-2:],
+            [
+                {"type": "text", "text": "step 11 done"},
+                {"type": "tool_use", "name": "Bash", "target": "echo 11"},
+            ],
+        )
+        events.unlink()
+        self.assertIsNone(server.progress_tail(self.state / task_id))
+
+    def test_without_an_event_stream_there_is_no_progress(self):
+        os.environ.update(STUB_EVENTS="0", STUB_SLEEP="2")
+        task_id = self.start()["task_id"]
+        self.assertNotIn("progress", self.running_view(task_id))
+        self.assertEqual(self.wait_finished(task_id)["status"], "done")
+
+
+class Outcome(Base):
+    def test_the_trailing_status_line_becomes_the_outcome(self):
+        os.environ["STUB_OUTCOME"] = "Partial"
+        task_id = self.start()["task_id"]
+        view = self.wait_finished(task_id)
+        self.assertEqual(view["status"], "done")
+        self.assertEqual(view["outcome"], "partial")
+        self.assertIn("partial", view["next"])
+        self.assertTrue(view["output"]["text"].endswith("STATUS: Partial"))
+        self.assertEqual(self.usage_for(task_id)[0]["outcome"], "partial")
+
+    def test_a_blocked_verdict_is_passed_on_as_is(self):
+        os.environ["STUB_OUTCOME"] = "**blocked**"
+        view = self.wait_finished(self.start()["task_id"])
+        self.assertEqual(view["outcome"], "blocked")
+        self.assertIn("blocked", view["next"])
+
+
 class Resume(Base):
+    def test_a_fresh_task_is_given_its_session_id_up_front(self):
+        started = self.start()
+        session_id = started["session_id"]
+        self.assertEqual(str(uuid.UUID(session_id)), session_id)
+        self.assertEqual(self.meta(started["task_id"])["session_id"], session_id)
+        self.wait_finished(started["task_id"])
+        self.assertEqual(self.stub_args(started["task_id"])["session_id"], session_id)
+
     def test_a_finished_task_can_be_continued_in_the_same_directory(self):
         first = self.start()["task_id"]
         self.wait_finished(first)
         second = self.start(brief="## Goal\nand now refine it", resume_task=first)
         self.assertEqual(second["status"], "running")
+        self.assertEqual(second["session_id"], self.meta(first)["session_id"])
         self.wait_finished(second["task_id"])
-        self.assertEqual(self.stub_args(second["task_id"])["resume"], "stub-session-123")
+        args = self.stub_args(second["task_id"])
+        self.assertEqual(args["resume"], self.meta(first)["session_id"])
+        self.assertEqual(args["session_id"], "")  # a resumed session carries its own id
+        self.assertEqual(self.meta(second["task_id"])["resumes"], first)
+
+    def test_a_timed_out_task_can_be_continued_from_its_allocated_session(self):
+        first = self.start(role="hang", timeout_seconds=1)["task_id"]
+        timed_out = self.wait_finished(first, timeout=15)
+        self.assertEqual(timed_out["status"], "timeout")
+        self.assertEqual(timed_out["session_id"], self.meta(first)["session_id"])  # meta.json alone has it: there is no result
+        self.assertIn("resume_task", timed_out["next"])
+        second = self.start(resume_task=first)
+        self.wait_finished(second["task_id"])
+        self.assertEqual(self.stub_args(second["task_id"])["resume"], timed_out["session_id"])
+
+    def test_a_failed_task_can_be_continued(self):
+        first = self.start(role="fail")["task_id"]
+        self.wait_finished(first)
+        second = self.start(resume_task=first)
+        self.wait_finished(second["task_id"])
+        self.assertEqual(self.stub_args(second["task_id"])["resume"], self.meta(first)["session_id"])
+
+    def test_resume_falls_back_to_the_session_the_harness_reported(self):
+        self.state.mkdir(parents=True)
+        path = self.state / ORPHAN
+        path.mkdir()
+        server.write_meta(path, {"role": "coder", "title": "old", "cwd": str(self.work), "status": "done", "started_at": time.time()})
+        (path / "out.json").write_text(json.dumps({"result": "ok", "session_id": "reported-1"}), encoding="utf-8")
+        self.assertEqual(server.resume_session(server.load_config(), ORPHAN, self.work), "reported-1")
+        (path / "out.json").write_text(json.dumps({"result": "ok"}), encoding="utf-8")
+        with self.assertRaisesRegex(server.Refused, "left no session"):
+            server.resume_session(server.load_config(), ORPHAN, self.work)
 
     def test_resume_is_refused_for_another_directory_an_unfinished_or_an_unknown_task(self):
         first = self.start()["task_id"]
-        with self.assertRaisesRegex(server.Refused, "status done"):
+        with self.assertRaisesRegex(server.Refused, "status done, timeout or failed"):
             self.start(resume_task=first)
         self.wait_finished(first)
         other = self.root / "other"
@@ -222,7 +398,61 @@ class Resume(Base):
         with self.assertRaisesRegex(server.Refused, "different directory"):
             self.start(cwd=str(other), resume_task=first)
         with self.assertRaisesRegex(server.Refused, "unknown task"):
-            self.start(resume_task="20260101T000000Z-00000000")
+            self.start(resume_task=ORPHAN)
+
+    def test_without_keep_session_no_session_is_allocated(self):
+        self.save_config(keep_session=False)
+        started = self.start()
+        self.assertIsNone(started["session_id"])
+        self.wait_finished(started["task_id"])
+        args = self.stub_args(started["task_id"])
+        self.assertEqual((args["session_id"], args["keep"]), ("", "0"))
+        self.assertEqual(self.meta(started["task_id"])["session_id"], "")
+
+
+class Cancel(Base):
+    def test_a_running_task_is_cancelled_with_its_children(self):
+        task_id = self.start(role="hang")["task_id"]
+        grandchild = self.eventually(lambda: self.grandchild(task_id), message="the delegate never spawned its grandchild")
+        result = server.cancel_task(task_id)
+        self.assertEqual(
+            (result["task_id"], result["status"], result["outcome"], result["cancelled"]),
+            (task_id, "cancelled", "cancelled", True),
+        )
+        self.assertEqual(self.meta(task_id)["status"], "cancelled")
+        self.eventually(lambda: not server.pid_alive(grandchild), message="the delegate's grandchild outlived the cancellation")
+        self.assertEqual(self.marker_status(task_id), "cancelled")
+        usage = self.usage_for(task_id)
+        self.assertEqual((usage[0]["status"], usage[0]["outcome"]), ("cancelled", "cancelled"))
+        view = server.task_view(server.load_config(), task_id)
+        self.assertEqual((view["status"], view["error"]), ("cancelled", "cancelled by the user"))
+        time.sleep(0.3)  # a runner that survived would have reported by now
+        self.assertEqual(self.meta(task_id)["status"], "cancelled")
+        self.assertEqual(len(self.usage_for(task_id)), 1)
+
+    def test_cancelling_a_finished_task_leaves_it_alone(self):
+        task_id = self.start()["task_id"]
+        self.wait_finished(task_id)
+        marker = self.marker(task_id).read_text(encoding="utf-8")
+        result = server.cancel_task(task_id)
+        self.assertEqual((result["task_id"], result["status"], result["outcome"], result["cancelled"]), (task_id, "done", "already_terminal", False))
+        self.assertEqual(self.marker(task_id).read_text(encoding="utf-8"), marker)
+        self.assertEqual(len(self.usage_for(task_id)), 1)
+
+    def test_cancelling_twice_reports_the_first_cancellation(self):
+        task_id = self.start(role="hang")["task_id"]
+        self.running_view(task_id)
+        self.assertEqual(server.cancel_task(task_id)["outcome"], "cancelled")
+        again = server.cancel_task(task_id)
+        self.assertEqual((again["task_id"], again["status"], again["outcome"], again["cancelled"]), (task_id, "cancelled", "already_terminal", False))
+        self.assertEqual(len(self.usage_for(task_id)), 1)
+
+    def test_a_cancelled_task_cannot_be_resumed(self):
+        task_id = self.start(role="hang")["task_id"]
+        self.running_view(task_id)
+        server.cancel_task(task_id)
+        with self.assertRaisesRegex(server.Refused, "status done, timeout or failed"):
+            self.start(resume_task=task_id)
 
 
 class Guardrails(Base):
@@ -310,7 +540,7 @@ class Guardrails(Base):
             with self.assertRaises(server.Refused):
                 server.task_view(server.load_config(), bad)
         with self.assertRaisesRegex(server.Refused, "unknown task"):
-            server.task_view(server.load_config(), "20260101T000000Z-00000000")
+            server.task_view(server.load_config(), ORPHAN)
 
 
 class Recovery(Base):
@@ -318,11 +548,13 @@ class Recovery(Base):
         dead = subprocess.Popen(["/usr/bin/true"])
         dead.wait()
         self.write_task(pid=dead.pid)
-        self.assertEqual(server.task_view(server.load_config(), "20260101T000000Z-00000000")["status"], "lost")
+        self.assertEqual(server.task_view(server.load_config(), ORPHAN)["status"], "lost")
+        self.assertEqual(self.marker_status(ORPHAN), "lost")
+        self.assertEqual(self.usage_for(ORPHAN)[0]["status"], "lost")
 
     def test_a_runner_past_its_deadline_is_reported_as_lost_even_if_alive(self):
         self.write_task(pid=os.getpid(), started_days_ago=1)
-        view = server.task_view(server.load_config(), "20260101T000000Z-00000000")
+        view = server.task_view(server.load_config(), ORPHAN)
         self.assertEqual(view["status"], "lost")
         self.assertIn("outcome is unknown", view["error"])
 
@@ -357,7 +589,7 @@ class Recovery(Base):
                 self.assertEqual(meta.get(f"k_{i}_{j}"), j)
 
     def write_task(self, pid, started_days_ago=0):
-        path = self.state / "20260101T000000Z-00000000"
+        path = self.state / ORPHAN
         path.mkdir(parents=True)
         server.write_meta(
             path,
@@ -377,6 +609,7 @@ class Recovery(Base):
         old = self.state / "20250101T000000Z-00000000"
         old.mkdir(parents=True)
         server.write_meta(old, {"status": "done", "created_at": time.time() - 3 * 86400, "started_at": time.time() - 3 * 86400})
+        server.mark_done(old.name, {"status": "done"})
         first = self.start()["task_id"]
         self.wait_finished(first)
         second = self.start()["task_id"]
@@ -385,6 +618,7 @@ class Recovery(Base):
         tasks = server.delegate_list(limit=5)["tasks"]
         self.assertEqual([task["task_id"] for task in tasks], [second, first])
         self.assertFalse(old.exists())
+        self.assertFalse(self.marker(old.name).exists())
 
 
 class CompletionMarkers(Base):
@@ -396,8 +630,9 @@ class CompletionMarkers(Base):
         while time.time() < deadline and not marker.is_file():
             time.sleep(0.05)
         self.assertTrue(marker.is_file(), f"no completion marker for {task_id}")
-        self.assertEqual(marker.read_text(encoding="utf-8"), status)
-        self.assertEqual(marker.stat().st_mode & 0o777, 0o644)
+        self.assertEqual(json.loads(marker.read_text(encoding="utf-8"))["status"], status)
+        self.assertEqual(marker.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.status_dir.stat().st_mode & 0o777, 0o700)
         leftovers = [path.name for path in self.status_dir.iterdir() if path.name.endswith(".tmp")]
         self.assertEqual(leftovers, [])
 
@@ -437,11 +672,13 @@ class CompletionMarkers(Base):
     def test_marker_io_errors_do_not_break_the_task(self):
         blocker = self.root / "blocker"
         blocker.write_text("not a directory", encoding="utf-8")
+        os.environ.pop("GDM_STATUS_DIR", None)  # fall back to the legacy variable name
         os.environ["GEMINI_DELEGATE_STATUS_DIR"] = str(blocker / "status")
         server.write_done_marker("20260101T000000Z-00000000", "done")
         server.remove_done_marker("20260101T000000Z-00000000")
         task_id = self.start()["task_id"]
-        self.assertEqual(self.wait_finished(task_id)["status"], "done")
+        self.assertEqual(self.wait_finished(task_id, marker=False)["status"], "done")
+        self.assertEqual(len(self.usage_for(task_id)), 1)
 
     def write_running_task(self, pid):
         task_id = "20260101T000000Z-00000000"
@@ -471,14 +708,32 @@ class Tools(Base):
         refused = server.delegate_start(role="scout", title="x", brief="b", cwd=str(self.work))
         self.assertEqual(refused["status"], "refused")
         self.assertIn("not open to Gemini", refused["reason"])
-        for task_id, reason in (("20260101T000000Z-00000000", "unknown task"), ("../../etc", "is not a task id")):
-            refused = server.delegate_check(task_id=task_id, wait_seconds=0, offset=0, max_chars=100)
-            self.assertEqual(refused["status"], "refused")
-            self.assertIn(reason, refused["reason"])
+        for task_id, reason in ((ORPHAN, "unknown task"), ("../../etc", "is not a task id")):
+            for call in (server.delegate_check, server.delegate_cancel):
+                refused = call(task_id=task_id, **({"wait_seconds": 0, "offset": 0, "max_chars": 100} if call is server.delegate_check else {}))
+                self.assertEqual(refused["status"], "refused")
+                self.assertIn(reason, refused["reason"])
         self.cfg_path.write_text("{not json", encoding="utf-8")
         broken = server.delegate_list()
         self.assertEqual(broken["status"], "refused")
         self.assertIn("not valid JSON", broken["reason"])
+
+    def test_the_tools_are_registered_in_lifecycle_order(self):
+        tools = asyncio.run(server.server.list_tools())
+        self.assertEqual([tool.name for tool in tools], ["delegate_start", "delegate_check", "delegate_list", "delegate_cancel"])
+        wire = [tool.annotations.model_dump(by_alias=True, exclude_none=True) for tool in tools]
+        self.assertEqual(
+            wire[0],
+            {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": True},
+        )
+        self.assertEqual(
+            wire[3],
+            {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": True, "openWorldHint": False},
+        )
+        start = tools[0].input_schema
+        self.assertEqual(start["required"], ["role", "title", "brief", "cwd"])
+        self.assertEqual((start["properties"]["no_skills"]["default"], start["properties"]["strict_mcp"]["default"]), (False, False))
+        self.assertEqual(tools[1].input_schema["properties"]["wait_seconds"]["default"], 15)
 
     def test_the_target_names_the_model_and_endpoint_that_really_run(self):
         settings = self.root / "settings.json"
@@ -559,6 +814,165 @@ class Tools(Base):
         again = server.wait_for_task(task_id, wait_seconds=25, offset=0, max_chars=100)
         self.assertEqual(again["status"], "done")
         self.assertLess(time.time() - began, 1)
+
+    def test_a_check_never_waits_longer_than_the_client_allows(self):
+        self.assertEqual(server.MAX_WAIT_SECONDS, 20)  # the default wait itself is asserted on the tool schema above
+        os.environ["STUB_SLEEP"] = "3"
+        original, server.MAX_WAIT_SECONDS = server.MAX_WAIT_SECONDS, 1
+        try:
+            task_id = self.start()["task_id"]
+            began = time.time()
+            view = server.wait_for_task(task_id, wait_seconds=25, offset=0, max_chars=100)
+            waited = time.time() - began
+        finally:
+            server.MAX_WAIT_SECONDS = original
+        self.assertEqual(view["status"], "running")
+        self.assertGreaterEqual(waited, 1.0)
+        self.assertLess(waited, 2.5)
+        self.assertEqual(self.wait_finished(task_id)["status"], "done")
+
+
+class Markers(Base):
+    def test_the_marker_appears_only_once_the_task_ends(self):
+        os.environ["STUB_SLEEP"] = "2"
+        task_id = self.start()["task_id"]
+        self.running_view(task_id)
+        self.assertFalse(self.marker(task_id).exists())
+        self.wait_finished(task_id)
+        marker = self.marker(task_id)
+        self.assertEqual(oct(os.stat(marker).st_mode & 0o777), "0o600")
+        self.assertEqual(oct(os.stat(self.status).st_mode & 0o777), "0o700")
+        body = json.loads(marker.read_text(encoding="utf-8"))
+        self.assertEqual((body["task_id"], body["status"]), (task_id, "done"))
+        self.assertTrue(body["finished_at"].endswith("Z"))
+
+    def test_an_unwritable_marker_dir_does_not_break_the_task(self):
+        blocker = self.root / "blocker"
+        blocker.write_text("a file, so no directory can be made under it", encoding="utf-8")
+        os.environ["GDM_STATUS_DIR"] = str(blocker / "status")
+        task_id = self.start()["task_id"]
+        self.assertEqual(self.wait_finished(task_id, marker=False)["status"], "done")
+        self.assertEqual(len(self.usage_for(task_id)), 1)
+
+
+class Usage(Base):
+    def test_each_finished_task_leaves_one_line_with_time_cost_and_bucket(self):
+        task_id = self.start()["task_id"]
+        self.wait_finished(task_id)
+        rows = self.usage_for(task_id)
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual(row["status"], "done")
+        self.assertIsNone(row["outcome"])
+        self.assertEqual(
+            (row["role"], row["cwd"], row["total_cost_usd"], row["cost_bucket"]),
+            ("coder", str(self.work), 0, "virtual"),
+        )
+        self.assertGreaterEqual(row["elapsed_seconds"], 1)
+        self.assertLess(row["elapsed_seconds"], 60)
+        self.assertTrue(row["ts"].endswith("Z"))
+        self.assertEqual(oct(os.stat(self.state / "usage.jsonl").st_mode & 0o777), "0o600")
+
+    def test_a_timeout_suggests_a_limit_from_earlier_runs_in_the_same_directory(self):
+        self.state.mkdir(parents=True)
+        other = self.root / "other"
+        other.mkdir()
+        with open(self.state / "usage.jsonl", "w", encoding="utf-8") as handle:
+            for n, seconds in enumerate((100, 200, 300)):
+                handle.write(json.dumps({"task_id": f"old{n}", "cwd": str(self.work), "status": "done", "elapsed_seconds": seconds}) + "\n")
+                handle.write(json.dumps({"task_id": f"elsewhere{n}", "cwd": str(other), "status": "done", "elapsed_seconds": 5000}) + "\n")
+        task_id = self.start(role="hang", timeout_seconds=1)["task_id"]
+        self.assertEqual(self.wait_finished(task_id, timeout=15)["status"], "timeout")
+        row = self.usage_for(task_id)[0]
+        self.assertEqual(row["status"], "timeout")
+        self.assertEqual(row["suggested_timeout_seconds"], 450)  # the p90 of 100/200/300s, and half again
+
+    def test_no_suggestion_until_three_earlier_runs_exist(self):
+        self.state.mkdir(parents=True)
+        with open(self.state / "usage.jsonl", "w", encoding="utf-8") as handle:
+            for n, seconds in enumerate((100, 200)):
+                handle.write(json.dumps({"task_id": f"old{n}", "cwd": str(self.work), "status": "done", "elapsed_seconds": seconds}) + "\n")
+        task_id = self.start(role="hang", timeout_seconds=1)["task_id"]
+        self.wait_finished(task_id, timeout=15)
+        self.assertNotIn("suggested_timeout_seconds", self.usage_for(task_id)[0])
+
+    def test_the_suggestion_is_the_p90_of_earlier_runs_and_never_below_the_limit_hit(self):
+        earlier = [{"elapsed_seconds": seconds} for seconds in (100, 200, 300)]
+        self.assertEqual(server.suggested_timeout(earlier, 1), 450)
+        self.assertEqual(server.suggested_timeout(earlier, 900), 1350)
+        self.assertEqual(server.suggested_timeout(earlier[:2], 1), None)  # fewer than three runs: nothing to go on
+        self.assertEqual(server.suggested_timeout([{"elapsed_seconds": None}] * 5, 60), None)
+        self.assertEqual(server.suggested_timeout([], 60), None)
+
+    def test_cost_bucket_separates_api_spend_from_nominal_cost(self):
+        api = {"harness": "claude", "model": "sonnet", "base_url": ""}
+        self.assertEqual(server.cost_bucket(api), "api")
+        self.assertEqual(server.cost_bucket({**api, "endpoint_host": "api.anthropic.com"}), "api")
+        self.assertEqual(server.cost_bucket({**api, "endpoint_host": "open.bigmodel.cn"}), "virtual")
+        self.assertEqual(server.cost_bucket({"harness": "agy", "model": "gemini-4-hydrogen-low", "base_url": ""}), "virtual")
+        self.assertEqual(server.cost_bucket({}), "virtual")
+
+
+class ParseOutput(unittest.TestCase):
+    """The harness result JSON read directly: a diagnostic must not be dropped on the way out."""
+
+    def parse(self, payload):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            (path / "out.json").write_text(json.dumps(payload), encoding="utf-8")
+            return server.parse_output(path)
+
+    def test_terminal_reason_and_errors_are_surfaced(self):
+        # is_error can still be false: the reason lives only in these two keys.
+        errors = ["[claude-code:unrecognized_model] glm-x is not in the built-in price table"]
+        text, info = self.parse(
+            {
+                "type": "result",
+                "subtype": "success",
+                "is_error": False,
+                "terminal_reason": "error",
+                "errors": errors,
+                "num_turns": 1,
+                "session_id": "stub-session-123",
+                "result": "## Goal\ndo the thing",
+            }
+        )
+        self.assertEqual(text, "## Goal\ndo the thing")
+        self.assertFalse(info["is_error"])
+        self.assertEqual(info["terminal_reason"], "error")
+        self.assertEqual(info["errors"], errors)
+
+    def test_keys_the_harness_did_not_send_are_not_invented(self):
+        _, info = self.parse({"type": "result", "subtype": "success", "is_error": False, "result": "ok"})
+        self.assertEqual(info, {"subtype": "success", "is_error": False})
+
+    def test_the_trailing_status_line_is_the_outcome(self):
+        for text, outcome in (
+            ("All tests pass.\n\nSTATUS: done", "done"),
+            ("status: PARTIAL", "partial"),
+            ("**STATUS: blocked**", "blocked"),
+            ("**status**: DONE", "done"),
+            ("- STATUS: done.", "done"),
+            ("STATUS：done", "done"),
+            ("STATUS: partial — the Node tests remain", "partial"),
+            ("STATUS: done\n\n", "done"),
+        ):
+            _, info = self.parse({"result": text})
+            self.assertEqual(info.get("outcome"), outcome, text)
+
+    def test_a_status_line_that_is_not_at_the_end_does_not_count(self):
+        _, info = self.parse({"result": "STATUS: done\n\nOh, one more thing:\nit is not done after all.\nReally not."})
+        self.assertNotIn("outcome", info)
+        _, info = self.parse({"result": "The STATUS: done line is what the protocol asks for."})
+        self.assertNotIn("outcome", info)
+
+    def test_plain_text_output_is_searched_too(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            (path / "out.json").write_text("not json\nSTATUS: blocked", encoding="utf-8")
+            text, info = server.parse_output(path)
+        self.assertEqual(text, "not json\nSTATUS: blocked")
+        self.assertEqual(info, {"outcome": "blocked"})
 
 
 class HarnessUpgrades(Base):
