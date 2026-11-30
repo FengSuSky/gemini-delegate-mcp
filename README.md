@@ -38,47 +38,23 @@ python3 -m venv .venv
 ```
 
 `--check-config` 除了打印生效配置，还会预检上游兼容性：确认 `run_delegate.sh --help`
-支持本服务用到的 `--resolve-only`、`--fallback`、`--timeout`、`--session-id`、`--resume`、
-`--no-skills`、`--strict-mcp`，并对 `allowed_roles` 里的每个角色执行一次 `--resolve-only`
-解析，打印真正会用的 harness、模型和端点。上游版本过旧或角色配置有误时以退出码 2 结束，
-并给出升级与修复指引。
+支持本服务用到的 `--resolve-only`、`--fallback`、`--timeout`、`--session-id`、`--resume`，
+并对 `allowed_roles` 里的每个角色执行一次 `--resolve-only` 解析，打印真正会用的 harness、
+模型和端点。上游版本过旧或角色配置有误时以退出码 2 结束，并给出升级与修复指引。
 
-## 它提供四个工具
+## 它提供五个工具
 
 | 工具 | 作用 | Gemini 侧的性质 |
 |---|---|---|
-| `delegate_start` | 把一份简报派给本地 agent，立即返回 `task_id`（支持可选 `worktree=true` 自动隔离） | 写操作，默认 `destructiveHint=false` 避免重复弹窗，安全由先审简报与白名单把关 |
+| `local_exec` | 同步跑一条短命令（默认 20 秒、上限 20 秒），返回退出码、stdout、stderr；输出按 `max_chars` 保留尾部 | 执行本机命令，`destructiveHint=false`，目录受白名单约束 |
+| `delegate_start` | 把一份简报派给本地 agent，立即返回 `task_id` | 写操作，默认 `destructiveHint=false` 避免重复弹窗，安全由先审简报与白名单把关 |
 | `delegate_check` | 查进度和结果（`wait_seconds` 默认 15 秒、上限 20 秒，避免客户端超时）；运行中解析 `out.json.events.jsonl` 实时进度，结束时附带结构化 Git `changes` 摘要 | 只读 |
 | `delegate_list` | 列出最近的任务 | 只读 |
-| `delegate_cancel` | 立即终止运行中的任务及子进程组，写入 `cancelled` 完成标记，释放目录锁并汇报已产生的 Git 改动；已结束的任务原样返回 `outcome=already_terminal` | 会终止进程，标记为破坏性操作 |
+| `delegate_cancel` | 立即终止运行中的任务及子进程组，释放目录锁并汇报已产生的 Git 改动；已结束的任务原样返回 `outcome=already_terminal` | 会终止进程，标记为破坏性操作 |
 
-Gemini 客户端单次工具调用约 30 秒就会超时，所以任务被拆成“启动 + 轮询”两步：
-启动交给一个独立的脱离进程去跑，状态全部落在 `tasks/<task_id>/` 下。
-即使 Gemini 中途重启了 MCP 进程，`delegate_check` 照样能查到。
-
-## 完成标记（/tmp）
-
-任务进入终态时，服务会在 `/tmp/gemini-delegate-status/<task_id>.done` 留下一个小的 JSON 标记，
-形如 `{"task_id": "...", "status": "done", "finished_at": "...Z"}`；`status` 为 `done`、`failed`、
-`cancelled`、`lost` 或 `timeout`。主会话可以在任意对话里直接读这个文件，不必轮询 `delegate_check`，
-也不用挂载本仓库目录，最长可静默等待数百秒。
-
-- **写法**：先在同一目录写入临时文件，再用 `os.replace` 原子替换成 `.done`，文件权限 `0o600`，
-  目录权限 `0o700`；目录不存在时自动创建。不会写入简报、路径或其他内容。
-- **时机**：后台 runner 落盘 `done` / `failed` / `timeout`、`delegate_cancel` 取消运行中任务、
-  `delegate_check` / `delegate_list` 判定任务 `lost` 时写入。
-- **清理**：按 `retention_days` 删除过期任务目录时，一并删除对应的标记文件。
-- **隔离**：优先读 `GDM_STATUS_DIR`，未设置时回退到旧变量 `GEMINI_DELEGATE_STATUS_DIR`
-  （单元测试用它避免污染真实 `/tmp`）。
-- **容错**：创建、写入、删除标记的 `OSError` 只记日志，不会影响任务状态或 MCP 工具的返回。
-
-## 用量日志（usage.jsonl）
-
-每个任务进入终态时，服务会向 `<state_dir>/usage.jsonl` 追加一行（权限 `0o600`），记录
-`ts`、`task_id`、`role`、`cwd`、`status`、`outcome`、`elapsed_seconds`、`total_cost_usd`
-和 `cost_bucket`（`api` 表示真金白银的 Anthropic API 花费，`virtual` 表示走第三方端点或别的
-harness 时的名义成本）。超时任务的这一行还会带上 `suggested_timeout_seconds`：至少三次同目录
-历史运行后，按耗时 p90 的 1.5 倍给出建议时限。写入失败同样只记日志，不影响任务。
+快命令（`ls`、`git status`、`cat`）直接用 `local_exec`；Gemini 客户端单次工具调用约 30 秒
+就会超时，所以长任务被拆成“启动 + 轮询”两步：启动交给一个独立的脱离进程去跑，状态全部落在
+`tasks/<task_id>/` 下。即使 Gemini 中途重启了 MCP 进程，`delegate_check` 照样能查到。
 
 ## 先读这一节：安全模型
 
@@ -90,8 +66,7 @@ harness 时的名义成本）。超时任务的这一行还会带上 `suggested_
 - **角色**：默认只有 `coder`。会动 AGY 额度的 `scout` / `fast` / `heavy` / `architect` 要手动加。
 - **降级**：`run_delegate.sh` 失败时默认会降到 `fast`（AGY）。这里默认传 `--fallback none`，失败就返回失败报告。
 - **并发**：最多 2 个任务同时跑；同一个 git 工作树（含其子目录）同时只允许 1 个。
-  独立的 git worktree 各有自己的顶层目录，可以并行；`delegate_start` 传 `worktree=true`
-  会在 `<repo>/.trees/gdm-<task_id>` 建一个隔离 worktree 和 `gdm/<task_id>` 分支。
+  独立的 git worktree 各有自己的顶层目录，可以并行。
 - **命令**：`test_cmd` 里的每个前缀各成一条 `Bash(<前缀>:*)` 规则，coder 只能运行这些命令，加上读写目录内的文件。
   为空时沿用 `run_delegate.sh` 自己的默认值（只有 `python3`，在 Node / uv / Go 项目里跑不了测试）。
   这个值只来自 `config.json`，模型没有任何参数可以改它。
@@ -219,5 +194,4 @@ cd ~/work/gemini-delegate-mcp
 
 ## 停用
 
-在 Gemini 里删除这个 MCP 服务即可。要彻底移除，再删掉 `~/work/gemini-delegate-mcp` 目录；
-任务结束时留下的完成标记在 `/tmp/gemini-delegate-status/`，一并删除即可。
+在 Gemini 里删除这个 MCP 服务即可。要彻底移除，再删掉 `~/work/gemini-delegate-mcp` 目录。

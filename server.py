@@ -1,21 +1,18 @@
 #!/usr/bin/env python3
-"""Expose the local multi-agent delegation script (run_delegate.sh) to the Gemini
-desktop app as four MCP tools.
+"""Expose quick local commands and the multi-agent delegation script (run_delegate.sh)
+to the Gemini desktop app as five MCP tools: ``local_exec`` for a short synchronous
+command, and ``delegate_start`` / ``delegate_check`` / ``delegate_list`` /
+``delegate_cancel`` for work that must outlive a single tool call.
 
 The Gemini client cuts a single tool call off at roughly 30 seconds, so a
 delegation is split the way any long job is: ``delegate_start`` hands the work to
 a detached runner and returns at once, ``delegate_check`` polls for it, and
-``delegate_cancel`` stops it.
+``delegate_cancel`` stops it. State lives on disk only, so a check still works
+when the client has restarted the server process in between.
 
     MCP server (stdio):  python server.py
     Run one task:        python server.py --run <task_dir>
     Validate config:     python server.py --check-config
-
-State lives on disk only, so a check still works when the client has restarted
-the server process in between. A finished task also leaves
-``$GDM_STATUS_DIR/<task_id>.done`` (default ``/tmp/gemini-delegate-status``) for
-anything that would rather poll a file than call a tool, and one line in
-``<state_dir>/usage.jsonl`` saying how long it ran and what it cost.
 """
 
 from __future__ import annotations
@@ -24,7 +21,6 @@ import argparse
 from contextlib import contextmanager
 import fcntl
 import json
-import math
 import os
 import re
 import shlex
@@ -36,10 +32,9 @@ import threading
 import time
 import traceback
 import uuid
-from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Annotated, Any, Callable
 from urllib.parse import urlsplit
 
 from mcp.server.mcpserver import MCPServer
@@ -60,18 +55,11 @@ LOST_AFTER_SECONDS = 120
 # The Gemini client drops a tool call at about 25s, so a wait near that mark only loses the call.
 MAX_WAIT_SECONDS = 20
 DEFAULT_WAIT_SECONDS = 15
-RECENT_PROGRESS = 10
-USAGE_FILE = "usage.jsonl"
+RECENT_PROGRESS = 5
 SANDBOX_HINT = " (in the Gemini app, turn on 'Allow full file access' for this MCP server)"
-# Terminal completions are mirrored under /tmp so a read-only main session can
-# see them without polling this server or mounting the task directory.
-STATUS_DIR_ENV = "GDM_STATUS_DIR"
-STATUS_DIR_FALLBACK_ENV = "GEMINI_DELEGATE_STATUS_DIR"
-DEFAULT_STATUS_DIR = "/tmp/gemini-delegate-status"
-TERMINAL_STATUSES = ("done", "failed", "cancelled", "lost", "timeout")
 DELEGATE_KIT_URL = "https://github.com/FengSuSky/multi-agent-delegation-kit"
 # Flags this server passes to run_delegate.sh; --check-config refuses a script that lacks any of them.
-DELEGATE_FLAGS = ("--resolve-only", "--fallback", "--timeout", "--session-id", "--resume", "--no-skills", "--strict-mcp")
+DELEGATE_FLAGS = ("--resolve-only", "--fallback", "--timeout", "--session-id", "--resume")
 DELEGATE_KIT_GUIDE = (
     f"gemini-delegate-mcp runs the multi-agent-delegation-kit script {DELEGATE_KIT_URL}; "
     "install or update it with ./install.sh and point run_delegate in config.json at the installed "
@@ -113,10 +101,6 @@ def log(message: str) -> None:
     stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     sys.stderr.write(f"[gemini-delegate {stamp}] {message}\n")
     sys.stderr.flush()
-
-
-def squeeze(text: Any, limit: int) -> str:
-    return " ".join(str(text).split())[:limit]
 
 
 # --------------------------------------------------------------------------- config
@@ -236,53 +220,6 @@ def update_meta(path: Path, only_if_status: str | None = None, **fields: Any) ->
         return meta
 
 
-# ------------------------------------------------------------------ completion markers
-
-
-def status_dir() -> Path:
-    """GDM_STATUS_DIR wins; the older GEMINI_DELEGATE_STATUS_DIR still works as a fallback."""
-    configured = os.environ.get(STATUS_DIR_ENV) or os.environ.get(STATUS_DIR_FALLBACK_ENV) or DEFAULT_STATUS_DIR
-    return Path(configured).expanduser()
-
-
-def write_done_marker(task_id: str, status: str) -> None:
-    """Best-effort atomic marker; /tmp I/O errors must never affect the task."""
-    if status not in TERMINAL_STATUSES:
-        return
-    directory = status_dir()
-    tmp = directory / f".{task_id}.{os.getpid()}.{threading.get_ident()}.tmp"
-    try:
-        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-        tmp.write_text(
-            json.dumps(
-                {
-                    "task_id": task_id,
-                    "status": status,
-                    "finished_at": iso(time.time()),
-                },
-                ensure_ascii=False,
-            )
-            + "\n",
-            encoding="utf-8",
-        )
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, directory / f"{task_id}.done")
-    except OSError as exc:
-        try:
-            tmp.unlink(missing_ok=True)
-        except OSError:
-            pass
-        log(f"completion marker for {task_id} not written: {exc}")
-
-
-def remove_done_marker(task_id: str) -> None:
-    """Best-effort removal, used when a task directory is pruned."""
-    try:
-        (status_dir() / f"{task_id}.done").unlink(missing_ok=True)
-    except OSError as exc:
-        log(f"completion marker for {task_id} not removed: {exc}")
-
-
 def iso(stamp: float) -> str:
     return datetime.fromtimestamp(stamp, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -305,16 +242,6 @@ def task_dirs(cfg: dict[str, Any]) -> list[tuple[Path, dict[str, Any]]]:
     return found
 
 
-def mark_done(task_id: str, meta: dict[str, Any]) -> None:
-    """Leave <task_id>.done for anything that polls a file rather than calling a tool.
-    Best-effort by design: a bookkeeping failure must never keep a task from finishing."""
-    write_done_marker(task_id, meta.get("status"))
-
-
-def forget_done(task_id: str) -> None:
-    remove_done_marker(task_id)
-
-
 def refresh(path: Path, meta: dict[str, Any]) -> dict[str, Any]:
     """Reconcile a task still marked running with what its runner is doing."""
     if meta.get("status") != "running":
@@ -327,7 +254,7 @@ def refresh(path: Path, meta: dict[str, Any]) -> dict[str, Any]:
     deadline = started_at + meta.get("timeout_seconds", 0) + LOST_AFTER_SECONDS
     if now < deadline and pid_alive(meta.get("pid")):
         return meta
-    lost = finish(path, "lost", error="the runner stopped without reporting; the task outcome is unknown")
+    lost = end_task(path, "lost", error="the runner stopped without reporting; the task outcome is unknown")
     return lost or read_meta(path)
 
 
@@ -340,7 +267,6 @@ def prune(cfg: dict[str, Any]) -> None:
     for path, meta in task_dirs(cfg):
         if meta.get("status") != "running" and (meta.get("created_at") or 0) < cutoff:
             shutil.rmtree(path, ignore_errors=True)
-            remove_done_marker(path.name)
 
 
 # --------------------------------------------------------------------------- results
@@ -391,8 +317,7 @@ def parse_event_progress(path: Path, max_bytes: int = 524288) -> dict[str, Any] 
     if start > 0 and lines:
         lines = lines[1:]  # drop potentially truncated first line
     tool_calls = 0
-    recent: deque[dict[str, str]] = deque(maxlen=RECENT_PROGRESS)
-    recent_tools: list[str] = []
+    recent: list[str] = []
     denials = 0
     last_message = ""
     for line in lines:
@@ -417,29 +342,15 @@ def parse_event_progress(path: Path, max_bytes: int = 524288) -> dict[str, Any] 
                         continue
                     if item.get("type") == "tool_use":
                         tool_calls += 1
-                        name = str(item.get("name") or "?")
-                        tool_input = item.get("input") if isinstance(item.get("input"), dict) else {}
-                        recent_tools.append(_tool_summary(name, item.get("input")))
-                        recent.append(
-                            {
-                                "type": "tool_use",
-                                "name": name,
-                                "target": next(
-                                    (squeeze(tool_input[key], 120) for key in ("file_path", "command", "pattern", "path", "prompt") if tool_input.get(key)),
-                                    "",
-                                ),
-                            }
-                        )
+                        recent.append(_tool_summary(str(item.get("name") or "?"), item.get("input")))
                     elif item.get("type") == "text" and isinstance(item.get("text"), str) and item["text"].strip():
                         last_message = " ".join(item["text"].split())[:200]
-                        recent.append({"type": "text", "text": squeeze(item["text"], 160)})
     if not (tool_calls or denials or last_message):
         return None
     progress: dict[str, Any] = {
         "tool_calls": tool_calls,
-        "recent": list(recent),
-        "recent_tools": recent_tools[-RECENT_PROGRESS:],
         "permission_denials": denials,
+        "recent": recent[-RECENT_PROGRESS:],
     }
     if last_message:
         progress["last_message"] = last_message
@@ -499,50 +410,6 @@ def parse_output(path: Path) -> tuple[str, dict[str, Any]]:
     return text, info
 
 
-def progress_tail(path: Path) -> dict[str, Any] | None:
-    """What the agent has been doing, from the event stream run_delegate.sh keeps next to out.json
-    for the claude harness: every tool call is counted, the last few are described."""
-    events = path / "out.json.events.jsonl"
-    if not events.is_file():
-        return None
-    tool_calls = 0
-    recent: deque[dict[str, str]] = deque(maxlen=RECENT_PROGRESS)
-    try:
-        with open(events, encoding="utf-8", errors="replace") as handle:
-            for line in handle:
-                if '"assistant"' not in line:
-                    continue
-                try:
-                    event = json.loads(line)
-                except ValueError:
-                    continue  # the last line is still being written
-                if not isinstance(event, dict) or event.get("type") != "assistant":
-                    continue
-                message = event.get("message")
-                content = message.get("content") if isinstance(message, dict) else None
-                for block in content if isinstance(content, list) else []:
-                    if not isinstance(block, dict):
-                        continue
-                    if block.get("type") == "tool_use":
-                        args = block.get("input") if isinstance(block.get("input"), dict) else {}
-                        tool_calls += 1
-                        recent.append(
-                            {
-                                "type": "tool_use",
-                                "name": str(block.get("name") or "?"),
-                                "target": next(
-                                    (squeeze(args[key], 120) for key in ("file_path", "command", "pattern", "path", "prompt") if args.get(key)),
-                                    "",
-                                ),
-                            }
-                        )
-                    elif block.get("type") == "text" and str(block.get("text") or "").strip():
-                        recent.append({"type": "text", "text": squeeze(block["text"], 160)})
-    except OSError:
-        pass
-    return {"tool_calls": tool_calls, "recent": list(recent)}
-
-
 def task_view(cfg: dict[str, Any], task_id: str, offset: int = 0, max_chars: int = 6000) -> dict[str, Any]:
     path = task_path(cfg, task_id)
     meta = refresh(path, read_meta(path))
@@ -557,8 +424,6 @@ def task_view(cfg: dict[str, Any], task_id: str, offset: int = 0, max_chars: int
         "timeout_seconds": meta.get("timeout_seconds"),
         "exit_code": meta.get("exit_code"),
     }
-    if meta.get("worktree"):
-        view["worktree"] = meta["worktree"]
     if meta.get("changes"):
         view["changes"] = meta["changes"]
     text, info = parse_output(path)
@@ -587,7 +452,7 @@ def task_view(cfg: dict[str, Any], task_id: str, offset: int = 0, max_chars: int
         view["next"] = f"Still running. Call delegate_check again with wait_seconds={MAX_WAIT_SECONDS}."
         if progress:
             view["next"] = (
-                f"Still running, {progress['tool_calls']} tool call(s) so far (see progress). "
+                f"Still running, {progress['tool_calls']} tool calls so far (see progress). "
                 f"Call delegate_check again with wait_seconds={MAX_WAIT_SECONDS}."
             )
     elif status == "done" and info.get("permission_denials"):
@@ -689,33 +554,12 @@ def capture_git_changes(cwd: Path, head_before: str | None) -> dict[str, Any] | 
     }
 
 
-def create_worktree(cwd: Path, task_id: str, allowed_dirs: list[Path]) -> dict[str, str]:
-    toplevel = workspace_git_root(cwd, allowed_dirs)
-    if toplevel is None:
-        raise Refused("worktree=True requires cwd to be inside a git repository.")
-    branch = f"gdm/{task_id}"
-    wt_path = toplevel / ".trees" / f"gdm-{task_id}"
-    wt_path.parent.mkdir(parents=True, exist_ok=True)
-    proc = _git_run(toplevel, ["worktree", "add", "-b", branch, str(wt_path)], timeout=30)
-    if not proc or proc.returncode != 0:
-        detail = " ".join(((proc.stderr or proc.stdout) if proc else "timeout").split())[-300:]
-        raise Refused(f"could not create git worktree: {detail}")
-    return {"path": str(wt_path.resolve()), "branch": branch, "source_repo": str(toplevel)}
-
-
-def cleanup_worktree(wt_info: dict[str, str]) -> None:
-    source = Path(wt_info["source_repo"])
-    _git_run(source, ["worktree", "remove", "--force", wt_info["path"]], timeout=15)
-    _git_run(source, ["branch", "-D", wt_info["branch"]], timeout=10)
-
-
 def workspace_git_root(cwd: Path, allowed_dirs: list[Path]) -> Path | None:
     """The working-tree root for cwd, but only when that root is itself open for delegation.
 
     A directory that merely lives inside some enclosing checkout (for example a
     scratch dir under a project) is not a shared workspace: treating its outer repo
-    as the root would block unrelated directories and let worktree=True write
-    outside the allowlist.
+    as the root would block unrelated directories and over-extend the lock.
     """
     top = git_toplevel(cwd)
     if top is None:
@@ -778,15 +622,6 @@ def effective_target(target: dict[str, Any], settings_path: Path | None = None) 
     return described
 
 
-def cost_bucket(target: dict[str, Any]) -> str:
-    """'api' when the run bills Anthropic's API in dollars. Behind another endpoint, or on another
-    harness, the harness's total_cost_usd is a nominal figure: the vendor bills its own quota."""
-    host = str(target.get("endpoint_host") or "").lower()
-    if target.get("harness") != "claude" or (host and not host.endswith("anthropic.com")):
-        return "virtual"
-    return "api"
-
-
 def resume_session(cfg: dict[str, Any], task_id: str, cwd: Path) -> str:
     path = task_path(cfg, task_id)
     meta = read_meta(path)
@@ -813,8 +648,6 @@ def delegate_command(
     timeout: int,
     session_id: str | None,
     resumed: bool = False,
-    no_skills: bool = False,
-    strict_mcp: bool = False,
 ) -> list[str]:
     command = [
         "/bin/bash",
@@ -836,10 +669,6 @@ def delegate_command(
     if session_id:
         # --session-id also keeps the session on disk, which is what makes a timed-out run resumable.
         command += ["--resume" if resumed else "--session-id", session_id]
-    if no_skills:
-        command += ["--no-skills"]
-    if strict_mcp:
-        command += ["--strict-mcp"]
     return command
 
 
@@ -857,9 +686,6 @@ def start_task(
     cwd: str,
     timeout_seconds: int | None = None,
     resume_task: str | None = None,
-    no_skills: bool = False,
-    strict_mcp: bool = False,
-    worktree: bool = False,
 ) -> dict[str, Any]:
     cfg = load_config()
     if role not in cfg["allowed_roles"]:
@@ -867,8 +693,6 @@ def start_task(
             f"Role '{role}' is not open to Gemini. Open roles: {cfg['allowed_roles']} "
             "(add more in allowed_roles in config.json)."
         )
-    if worktree and resume_task:
-        raise Refused("Cannot combine worktree=True with resume_task; pass the existing worktree path as cwd instead.")
     path = resolve_cwd(cfg, cwd)
     brief = (brief or "").strip()
     if not brief or len(brief) > cfg["max_brief_chars"]:
@@ -892,25 +716,18 @@ def start_task(
                 "wait for one to finish."
             )
         task_id = f"{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:8]}"
-        wt_info: dict[str, str] | None = None
-        if worktree:
-            wt_info = create_worktree(path, task_id, cfg["allowed_dirs"])
-            run_cwd = Path(wt_info["path"])
-            lock_key = str(run_cwd)
-            git_root = workspace_git_root(run_cwd, cfg["allowed_dirs"])
-        else:
-            run_cwd = path
-            git_root = workspace_git_root(path, cfg["allowed_dirs"])
-            lock_key = str(git_root) if git_root is not None else str(path.resolve())
-            for task in running:
-                task_key = task.get("lock_key") or (
-                    workspace_lock_key(Path(task["cwd"]), cfg["allowed_dirs"]) if task.get("cwd") else ""
+        run_cwd = path
+        git_root = workspace_git_root(path, cfg["allowed_dirs"])
+        lock_key = str(git_root) if git_root is not None else str(path.resolve())
+        for task in running:
+            task_key = task.get("lock_key") or (
+                workspace_lock_key(Path(task["cwd"]), cfg["allowed_dirs"]) if task.get("cwd") else ""
+            )
+            if task_key == lock_key:
+                raise Refused(
+                    f"A task is already running in {lock_key} (cwd: {task.get('cwd')}); "
+                    "wait for it to finish (delegate_list shows it)."
                 )
-                if task_key == lock_key:
-                    raise Refused(
-                        f"A task is already running in {lock_key} (cwd: {task.get('cwd')}); "
-                        "wait for it to finish (delegate_list shows it)."
-                    )
         prune(cfg)
 
         task_dir = cfg["state_dir"] / task_id
@@ -935,11 +752,9 @@ def start_task(
                 "session_id": session_id or "",
                 "target": target,
                 "command": delegate_command(
-                    cfg, role, run_cwd, task_dir, timeout, session_id, bool(resume_task), no_skills, strict_mcp
+                    cfg, role, run_cwd, task_dir, timeout, session_id, bool(resume_task)
                 ),
             }
-            if wt_info:
-                meta["worktree"] = wt_info
             write_meta(task_dir, meta)
             with open(task_dir / "runner.log", "ab") as runner_log:
                 proc = subprocess.Popen(
@@ -954,13 +769,11 @@ def start_task(
             _spawned.append(proc)
         except OSError as exc:
             shutil.rmtree(task_dir, ignore_errors=True)
-            if wt_info:
-                cleanup_worktree(wt_info)
             raise Refused(f"could not start the runner: {exc}.{SANDBOX_HINT}") from None
         update_meta(task_dir, pid=proc.pid)
 
     log(f"started {task_id} role={role} target={target['harness']}:{target['model']} cwd={run_cwd}")
-    result: dict[str, Any] = {
+    return {
         "task_id": task_id,
         "status": "running",
         "role": role,
@@ -971,121 +784,14 @@ def start_task(
         "brief_preview": brief[:500],
         "next": f"Call delegate_check with task_id='{task_id}' and wait_seconds={MAX_WAIT_SECONDS}.",
     }
-    if wt_info:
-        result["worktree"] = wt_info
-    return result
 
 
-def terminate_group(pid: int | None, exited: Callable[[], bool]) -> None:
+def terminate_group(pid: int | None, exited: Callable[[], bool] | None = None) -> None:
     """Stop a process and everything in its process group (it leads that group): TERM first, KILL
-    after the grace period. The group is signalled either way, so stragglers do not outlive it."""
-    if not pid:
-        return
-    for sig in (signal.SIGTERM, signal.SIGKILL):
-        try:
-            os.killpg(pid, sig)
-        except (ProcessLookupError, PermissionError):
-            return
-        deadline = time.time() + KILL_GRACE_SECONDS
-        while time.time() < deadline and not exited():
-            time.sleep(0.1)
-
-
-def process_gone(pid: int | None) -> bool:
-    """True once nothing alive has this pid. A runner this server started is reaped first:
-    a zombie still answers kill(0)."""
-    reap()
-    return not pid_alive(pid)
-
-
-def end_task(path: Path, status: str, **fields: Any) -> dict[str, Any] | None:
-    """Move a running task to a terminal status; a task that ended already is left as it is.
-    -> the final meta when this call ended the task, else None"""
-    meta = read_meta(path)
-    if meta.get("status") != "running":
-        return None
-    updated = update_meta(path, only_if_status="running", status=status, finished_at=time.time(), **fields)
-    return updated if updated.get("status") == status else None
-
-
-def read_usage(state_dir: Path) -> list[dict[str, Any]]:
-    usage = state_dir / USAGE_FILE
-    try:
-        lines = usage.read_text(encoding="utf-8", errors="replace").splitlines()
-    except OSError:
-        return []
-    records = []
-    for line in lines:
-        try:
-            record = json.loads(line)
-        except ValueError:
-            continue
-        if isinstance(record, dict):
-            records.append(record)
-    return records
-
-
-def suggested_timeout(earlier: list[dict[str, Any]], limit: int) -> int | None:
-    """Half again as long as the p90 of at least three earlier runs in the same directory, never
-    below the limit just hit, rounded up to 30s. -> None when there is less to go on."""
-    durations = sorted(float(record["elapsed_seconds"]) for record in earlier if isinstance(record.get("elapsed_seconds"), (int, float)))
-    if len(durations) < 3:
-        return None
-    p90 = durations[max(0, math.ceil(0.9 * len(durations)) - 1)]
-    return int(math.ceil(max(p90, limit) * 1.5 / 30) * 30)
-
-
-def record_usage(path: Path, meta: dict[str, Any]) -> None:
-    """Append one line to usage.jsonl: how long the task ran, what it cost and where. Best-effort."""
-    try:
-        status = meta.get("status")
-        started, finished = meta.get("started_at") or 0, meta.get("finished_at") or time.time()
-        info = parse_output(path)[1]
-        record = {
-            "ts": iso(finished),
-            "task_id": path.name,
-            "role": meta.get("role"),
-            "cwd": meta.get("cwd"),
-            "status": status,
-            "outcome": info.get("outcome") or ("cancelled" if status == "cancelled" else None),
-            "elapsed_seconds": int(finished - started) if started else None,
-            "total_cost_usd": info.get("total_cost_usd"),
-            "cost_bucket": cost_bucket(meta.get("target") or {}),
-        }
-        if status == "timeout":
-            earlier = [
-                row
-                for row in read_usage(path.parent)
-                if row.get("cwd") == record["cwd"] and row.get("task_id") != path.name
-            ]
-            hint = suggested_timeout(earlier, meta.get("timeout_seconds") or 0)
-            if hint is not None:
-                record["suggested_timeout_seconds"] = hint
-        fd = os.open(path.parent / USAGE_FILE, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-        with os.fdopen(fd, "a", encoding="utf-8") as handle:
-            handle.write(json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n")
-    except OSError:
-        pass
-
-
-def record_end(path: Path, meta: dict[str, Any]) -> None:
-    """Leave the .done marker and the usage line of a finished task behind."""
-    mark_done(path.name, meta)
-    record_usage(path, meta)
-
-
-def finish(path: Path, status: str, **fields: Any) -> dict[str, Any] | None:
-    """end_task followed by record_end: what every terminal path but cancel goes through."""
-    meta = end_task(path, status, **fields)
-    if meta:
-        record_end(path, meta)
-    return meta
-
-
-def terminate_pid_group(pid: int | None) -> None:
-    """Best-effort SIGTERM then SIGKILL for an external process group by pid."""
+    after the grace period. exited, when given, is polled during the grace period."""
     if not pid or pid == os.getpid():
         return
+    is_exited = exited or (lambda: not pid_alive(pid))
     for sig in (signal.SIGTERM, signal.SIGKILL):
         try:
             os.killpg(pid, sig)
@@ -1097,10 +803,18 @@ def terminate_pid_group(pid: int | None) -> None:
             except OSError:
                 return
         deadline = time.time() + KILL_GRACE_SECONDS
-        while time.time() < deadline:
-            if not pid_alive(pid):
-                return
+        while time.time() < deadline and not is_exited():
             time.sleep(0.1)
+
+
+def end_task(path: Path, status: str, **fields: Any) -> dict[str, Any] | None:
+    """Move a running task to a terminal status; a task that ended already is left as it is.
+    -> the final meta when this call ended the task, else None"""
+    meta = read_meta(path)
+    if meta.get("status") != "running":
+        return None
+    updated = update_meta(path, only_if_status="running", status=status, finished_at=time.time(), **fields)
+    return updated if updated.get("status") == status else None
 
 
 def cancel_task(task_id: str) -> dict[str, Any]:
@@ -1125,20 +839,19 @@ def cancel_task(task_id: str) -> dict[str, Any]:
             "outcome": "already_terminal",
         }
     child_pid, runner_pid = meta.get("child_pid"), meta.get("pid")
-    terminate_pid_group(child_pid)
+    terminate_group(child_pid)
     if runner_pid and runner_pid != child_pid:
-        terminate_pid_group(runner_pid)
+        terminate_group(runner_pid)
     # The runner may have launched its delegate between the meta read and its own death.
     late_child = read_meta(path).get("child_pid")
     if late_child != child_pid:
-        terminate_pid_group(late_child)
+        terminate_group(late_child)
     reap()
     changes = (
         capture_git_changes(Path(meta["git_root"]), meta.get("git_head_before")) if meta.get("git_root") else None
     )
     if changes is not None:
         meta = update_meta(path, changes=changes)
-    record_end(path, meta)
     log(f"cancelled {task_id} cwd={meta.get('cwd')}")
     result: dict[str, Any] = {
         "task_id": task_id,
@@ -1168,7 +881,7 @@ def run_task(path: Path) -> int:
                 cwd=meta["cwd"],
             )
         except OSError as exc:
-            finish(path, "failed", error=f"could not launch the delegate: {exc}")
+            end_task(path, "failed", error=f"could not launch the delegate: {exc}")
             return 1
         meta = update_meta(path, pid=os.getpid(), child_pid=child.pid)
         try:
@@ -1181,13 +894,13 @@ def run_task(path: Path) -> int:
             }
             if changes is not None:
                 fields["changes"] = changes
-            finish(path, "timeout", **fields)
+            end_task(path, "timeout", **fields)
             return 124
         changes = capture_git_changes(Path(meta["git_root"]), meta.get("git_head_before")) if meta.get("git_root") else None
         fields = {"exit_code": code}
         if changes is not None:
             fields["changes"] = changes
-        finish(path, "done" if code == 0 else "failed", **fields)
+        end_task(path, "done" if code == 0 else "failed", **fields)
         return code
 
 
@@ -1241,12 +954,87 @@ server = MCPServer(
     name="gemini-delegate",
     log_level="WARNING",
     instructions=(
-        "These tools hand self-contained tasks to coding agents installed on the user's Mac "
-        "(Claude Code, and others the user has configured) and run them in a chosen directory. "
-        "Start a task, then check it; cancel it when the user changes their mind; "
-        "never run two tasks in the same directory at once."
+        "local_exec runs one short command synchronously; everything else hands self-contained "
+        "tasks to coding agents installed on the user's Mac (Claude Code, and others the user has "
+        "configured) and runs them in a chosen directory. Start a task, then check it; cancel it "
+        "when the user changes their mind; never run two tasks in the same directory at once."
     ),
 )
+
+
+def run_local_exec(command: str, cwd: str, timeout_seconds: int = 20, max_chars: int = 12000) -> dict[str, Any]:
+    """Run one short command to completion and return its tail-truncated output."""
+    cfg = load_config()
+    path = resolve_cwd(cfg, cwd)
+    cmd_text = (command or "").strip()
+    if not cmd_text:
+        raise Refused("command must not be empty.")
+    timeout = min(max(int(timeout_seconds), 1), MAX_WAIT_SECONDS)
+    limit = min(max(int(max_chars), 100), 20000)
+    argv = [cfg["shell"], "-l", "-c", cmd_text] if cfg["login_shell"] else ["/bin/sh", "-c", cmd_text]
+    started = time.monotonic()
+    try:
+        proc = subprocess.Popen(
+            argv,
+            cwd=str(path),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
+    except OSError as exc:
+        raise Refused(f"could not run the command: {exc}.{SANDBOX_HINT}") from None
+    timed_out = False
+    try:
+        out, err = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        terminate_group(proc.pid, lambda: proc.poll() is not None)
+        out, err = proc.communicate()
+    elapsed_ms = int((time.monotonic() - started) * 1000)
+    stdout = out.decode("utf-8", errors="replace")
+    stderr = err.decode("utf-8", errors="replace")
+    result: dict[str, Any] = {
+        "status": "timeout" if timed_out else ("ok" if proc.returncode == 0 else "error"),
+        "exit_code": None if timed_out else proc.returncode,
+        "cwd": str(path),
+        "elapsed_ms": elapsed_ms,
+        "stdout": stdout[-limit:],
+        "stderr": stderr[-limit:],
+        "truncated": len(stdout) > limit or len(stderr) > limit,
+    }
+    if timed_out:
+        result["next"] = (
+            f"The command did not finish within {timeout}s and was killed. "
+            "For longer work, call delegate_start with a brief."
+        )
+    return result
+
+
+@server.tool(
+    title="Run a quick local command",
+    structured_output=True,
+    annotations=ToolAnnotations(
+        read_only_hint=False,
+        destructive_hint=False,
+        idempotent_hint=False,
+        open_world_hint=True,
+    ),
+    description=(
+        "Run one short shell command in cwd and return its exit code, stdout and stderr. "
+        "Use this fast path for quick reads (ls, git status, cat) instead of delegating; "
+        "the timeout is clamped to 1-20 seconds. cwd must be one of the directories the user "
+        "has opened for delegation. Long output keeps only its last max_chars characters. "
+        "If it times out, use delegate_start for work that needs longer."
+    ),
+)
+def local_exec(
+    command: Annotated[str, Field(description="Shell command to run, short enough to finish within the timeout.")],
+    cwd: Annotated[str, Field(description="Absolute path of the directory to run the command in.")],
+    timeout_seconds: Annotated[int, Field(description="Wall-clock limit, clamped to 1-20 seconds.")] = 20,
+    max_chars: Annotated[int, Field(description="Maximum characters of stdout/stderr to return (tail kept).")] = 12000,
+) -> dict[str, Any]:
+    return attempt(run_local_exec, command, cwd, timeout_seconds, max_chars)
 
 
 @server.tool(
@@ -1287,21 +1075,8 @@ def delegate_start(
         description="Task id of an earlier task (status done, timeout or failed) whose agent session "
         "should be continued (same directory only). Omit to start a fresh session.",
     ),
-    no_skills: bool = Field(
-        default=False,
-        description="Start the agent with no skills or slash commands loaded. Off by default.",
-    ),
-    strict_mcp: bool = Field(
-        default=False,
-        description="Start the agent with only the MCP servers of the delegation config connected. Off by default.",
-    ),
-    worktree: bool = Field(
-        default=False,
-        description="When true and cwd is a git repo, create an isolated git worktree under "
-        "<repo>/.trees/gdm-<task_id> on branch gdm/<task_id> so the main working tree is untouched.",
-    ),
 ) -> dict[str, Any]:
-    return attempt(start_task, role, title, brief, cwd, timeout_seconds, resume_task, no_skills, strict_mcp, worktree)
+    return attempt(start_task, role, title, brief, cwd, timeout_seconds, resume_task)
 
 
 @server.tool(
