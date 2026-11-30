@@ -27,7 +27,15 @@ import server  # noqa: E402
 TMP_ROOT = HERE / ".tmp"  # under $HOME: delegation outside it is refused by design
 LONG_BRIEF = "line\n" * 400
 ORPHAN = "20260101T000000Z-00000000"
-ENV_KEYS = ("GDM_CONFIG", "GDM_STATUS_DIR", "GEMINI_DELEGATE_STATUS_DIR", "STUB_SLEEP", "STUB_OUTCOME", "STUB_EVENTS")
+ENV_KEYS = (
+    "GDM_CONFIG",
+    "GDM_STATUS_DIR",
+    "GEMINI_DELEGATE_STATUS_DIR",
+    "STUB_SLEEP",
+    "STUB_OUTCOME",
+    "STUB_EVENTS",
+    "STUB_OMIT_FLAGS",
+)
 # What the stub's event stream adds up to: two whole tool calls, a text block before each, and a
 # third line that is still being written.
 EXPECTED_PROGRESS = [
@@ -788,6 +796,44 @@ class Tools(Base):
         refused = server.delegate_start(role="coder", title="x", brief="b", cwd=str(self.work))
         self.assertEqual(refused["status"], "refused")
         self.assertIn("must be a list of strings", refused["reason"])
+
+    def test_check_config_resolves_the_target_of_every_allowed_role(self):
+        import contextlib
+        import io
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(server.check_config(), 0)
+        shown, _ = json.JSONDecoder().raw_decode(out.getvalue())
+        self.assertEqual(set(shown["resolved_roles"]), {"coder", "fail", "hang"})
+        self.assertEqual(shown["resolved_roles"]["coder"]["harness"], "stub")
+        self.assertEqual(shown["resolved_roles"]["coder"]["model"], "stub-model")
+
+    def test_check_config_refuses_a_run_delegate_missing_required_flags(self):
+        import contextlib
+        import io
+
+        os.environ["STUB_OMIT_FLAGS"] = "--resume --no-skills"
+        err = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            self.assertEqual(server.check_config(), 2)
+        message = err.getvalue()
+        self.assertIn("--resume", message)
+        self.assertIn("--no-skills", message)
+        self.assertNotIn("--fallback", message)
+        self.assertIn("multi-agent-delegation-kit", message)
+        self.assertIn("install.sh", message)
+
+    def test_a_missing_run_delegate_names_the_upstream_kit(self):
+        self.save_config(run_delegate=str(self.root / "no-such-run_delegate.sh"))
+        with self.assertRaises(server.Refused) as caught:
+            server.load_config()
+        message = str(caught.exception)
+        self.assertIn("multi-agent-delegation-kit", message)
+        self.assertIn("install.sh", message)
+        refused = server.delegate_start(role="coder", title="x", brief="b", cwd=str(self.work))
+        self.assertEqual(refused["status"], "refused")
+        self.assertIn("multi-agent-delegation-kit", refused["reason"])
 
     def test_a_crash_is_reported_without_losing_the_call(self):
         original = server.load_config

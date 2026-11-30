@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gemini-delegate-mcp"
+version = "0.1.0"
+description = "MCP server that exposes the multi-agent-delegation-kit run_delegate.sh to the Gemini desktop app"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "mcp>=2.3.0",
+    "pydantic>=2.14.4",
+]
+
+[tool.setuptools]
+py-modules = ["server"]

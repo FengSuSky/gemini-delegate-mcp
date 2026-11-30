@@ -4,6 +4,45 @@
 Gemini 负责拆解和复盘，重活交给 `coder` 通道（Claude Code，走智谱 GLM Coding Plan），
 AGY 和 Claude 的额度都不动。
 
+## 前置依赖与项目关系
+
+本仓库不是一套独立的委派引擎，而是 **Gemini Desktop App 的本地能力扩展层**：它把 Gemini
+拆解出的任务，通过 MCP 工具交给本机已装的编码 agent 执行，让 Gemini 在桌面端获得更强的
+本地读写、运行测试和调度 agent 的能力。
+
+真正的角色路由与执行由上游项目
+[multi-agent-delegation-kit](https://github.com/FengSuSky/multi-agent-delegation-kit) 的
+`run_delegate.sh` 完成。本仓库只负责 MCP 协议、护栏（目录 / 角色 / 并发 / 时限）、任务
+生命周期与结果整理，**不复制** 上游的模型路由逻辑。
+
+```bash
+git clone https://github.com/FengSuSky/multi-agent-delegation-kit.git
+cd multi-agent-delegation-kit && ./install.sh
+```
+
+装好后确认 `config.json` 的 `run_delegate` 指向 `install.sh` 安装的脚本（默认
+`~/.agents/skills/multi-agent-delegation/scripts/run_delegate.sh`）。
+
+两套配置各管各的：
+
+| 配置 | 位置 | 负责 |
+|---|---|---|
+| kit `config.env` | 用户级 `~/.config/multi-agent-delegation/config.env`；项目级 `<repo>/.agents/delegation/config.env`（项目覆盖用户） | `scout` / `fast` / `coder` / `heavy` / `architect` 到 harness、模型、端点的映射，以及预算、降级链、effort、默认测试命令 |
+| MCP `config.json` | 本仓库根目录（本机文件，不入库） | 允许的目录与角色、并发数、任务时限、简报上限、是否允许降级、`run_delegate` 路径、状态目录 |
+
+本仓库用 `pyproject.toml` 声明运行依赖（Python ≥ 3.11、`mcp`、`pydantic`）。建议在虚拟环境里装：
+
+```bash
+python3 -m venv .venv
+.venv/bin/python -m pip install -e .
+```
+
+`--check-config` 除了打印生效配置，还会预检上游兼容性：确认 `run_delegate.sh --help`
+支持本服务用到的 `--resolve-only`、`--fallback`、`--timeout`、`--session-id`、`--resume`、
+`--no-skills`、`--strict-mcp`，并对 `allowed_roles` 里的每个角色执行一次 `--resolve-only`
+解析，打印真正会用的 harness、模型和端点。上游版本过旧或角色配置有误时以退出码 2 结束，
+并给出升级与修复指引。
+
 ## 它提供四个工具
 
 | 工具 | 作用 | Gemini 侧的性质 |

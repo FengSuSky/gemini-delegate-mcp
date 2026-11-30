@@ -6,10 +6,12 @@
 #   --role hang       spawn a grandchild (its pid in <out>.grandchild.pid) and sleep, to exercise the
 #                     timeout and cancel kills
 #   --resolve-only    answer with a fixed target
+#   --help            print the flags run_delegate.sh accepts and exit (check_config probes this)
 #
 #   STUB_SLEEP    seconds the coder role works before writing its result
 #   STUB_OUTCOME  when set, the result ends with "STATUS: <value>" (try "Partial" or "**blocked**")
 #   STUB_EVENTS   "0" writes no event stream (the claude harness streams one, agy does not)
+#   STUB_OMIT_FLAGS  space- or comma-separated flags --help must leave out, to test compatibility checks
 set -euo pipefail
 
 role=""
@@ -23,9 +25,11 @@ keep="0"
 no_skills="0"
 strict_mcp="0"
 resolve=""
+show_help="0"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    -h|--help) show_help="1"; shift 1 ;;
     --role) role="$2"; shift 2 ;;
     --dir) shift 2 ;;
     --brief) brief="$2"; shift 2 ;;
@@ -42,6 +46,18 @@ while [[ $# -gt 0 ]]; do
     *) echo "stub_delegate.sh: unexpected argument '$*'" >&2; exit 2 ;;
   esac
 done
+
+if [[ "$show_help" == "1" ]]; then
+  omitted=" ${STUB_OMIT_FLAGS:-} "
+  omitted="${omitted//,/ }"
+  for flag in --role --dir --brief --out --resolve-only --test-cmd --fallback --timeout \
+    --session-id --resume --keep-session --no-skills --strict-mcp; do
+    if [[ "$omitted" != *" $flag "* ]]; then
+      printf '  %s\n' "$flag"
+    fi
+  done
+  exit 0
+fi
 
 if [[ -n "$resolve" ]]; then
   printf '{"target":"%s","harness":"stub","model":"stub-model","mode":"default","base_url":"","api_key_env":""}\n' "$role"

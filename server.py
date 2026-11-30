@@ -69,6 +69,14 @@ STATUS_DIR_ENV = "GDM_STATUS_DIR"
 STATUS_DIR_FALLBACK_ENV = "GEMINI_DELEGATE_STATUS_DIR"
 DEFAULT_STATUS_DIR = "/tmp/gemini-delegate-status"
 TERMINAL_STATUSES = ("done", "failed", "cancelled", "lost", "timeout")
+DELEGATE_KIT_URL = "https://github.com/FengSuSky/multi-agent-delegation-kit"
+# Flags this server passes to run_delegate.sh; --check-config refuses a script that lacks any of them.
+DELEGATE_FLAGS = ("--resolve-only", "--fallback", "--timeout", "--session-id", "--resume", "--no-skills", "--strict-mcp")
+DELEGATE_KIT_GUIDE = (
+    f"gemini-delegate-mcp runs the multi-agent-delegation-kit script {DELEGATE_KIT_URL}; "
+    "install or update it with ./install.sh and point run_delegate in config.json at the installed "
+    "~/.agents/skills/multi-agent-delegation/scripts/run_delegate.sh"
+)
 
 DEFAULTS: dict[str, Any] = {
     "allowed_dirs": [],
@@ -139,7 +147,9 @@ def load_config() -> dict[str, Any]:
     cfg["state_dir"] = Path(cfg["state_dir"]).expanduser()
     cfg["allowed_dirs"] = [Path(p).expanduser() for p in cfg["allowed_dirs"]]
     if not cfg["run_delegate"].is_file():
-        raise Refused(f"run_delegate not found: {cfg['run_delegate']} (edit config.json)")
+        raise Refused(
+            f"run_delegate not found: {cfg['run_delegate']}. {DELEGATE_KIT_GUIDE}"
+        )
     if not Path(cfg["shell"]).is_file():
         raise Refused(f"shell not found: {cfg['shell']} (edit config.json)")
     return cfg
@@ -1368,14 +1378,50 @@ def delegate_cancel(task_id: str = Field(description="The task_id returned by de
 # --------------------------------------------------------------------------- entry points
 
 
+def delegate_help(cfg: dict[str, Any]) -> tuple[int, str]:
+    """Run `run_delegate.sh --help` once; check_config uses it to verify CLI compatibility."""
+    try:
+        proc = subprocess.run(
+            ["/bin/bash", str(cfg["run_delegate"]), "--help"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            stdin=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return -1, str(exc)
+    return proc.returncode, f"{proc.stdout}\n{proc.stderr}"
+
+
 def check_config() -> int:
     try:
         cfg = load_config()
     except Refused as exc:
         print(f"config problem: {exc}", file=sys.stderr)
         return 2
+    code, help_text = delegate_help(cfg)
+    missing = [flag for flag in DELEGATE_FLAGS if flag not in help_text]
+    if code != 0 or missing:
+        detail = f"--help exited with {code}" if code != 0 else f"missing flags: {missing}"
+        print(
+            f"config problem: {cfg['run_delegate']} is not compatible with this server ({detail}).",
+            file=sys.stderr,
+        )
+        print(DELEGATE_KIT_GUIDE, file=sys.stderr)
+        return 2
+    # Resolve every open role once, with a real directory, so a stale kit config surfaces here.
+    probe_dir = next((path for path in cfg["allowed_dirs"] if path.is_dir()), BASE_DIR)
+    resolved: dict[str, Any] = {}
+    for role in cfg["allowed_roles"]:
+        try:
+            resolved[role] = effective_target(resolve_role(cfg, role, probe_dir))
+        except Refused as exc:
+            print(f"config problem: role '{role}': {exc}", file=sys.stderr)
+            print(DELEGATE_KIT_GUIDE, file=sys.stderr)
+            return 2
     shown = {key: (str(value) if isinstance(value, Path) else value) for key, value in cfg.items()}
     shown["allowed_dirs"] = [str(path) for path in cfg["allowed_dirs"]]
+    shown["resolved_roles"] = resolved
     print(json.dumps(shown, indent=2, ensure_ascii=False))
     python = BASE_DIR / ".venv" / "bin" / "python"
     print("\nGemini app -> Settings -> Connectors -> add a custom local MCP server:")
