@@ -312,6 +312,59 @@ class ProgressAndOutcome(Base):
         self.assertIn("blocked", blocked["next"])
 
 
+class WorktreePassthrough(Base):
+    def test_flags_reach_the_delegate_and_the_status(self):
+        started = self.start(worktree=True, worktree_name="fix-auth")
+        self.assertEqual(started["status"], "running")
+        self.assertEqual(started["worktree"], True)
+        self.assertEqual(started["worktree_name"], "fix-auth")
+        self.assertNotIn("worktree_path", started)  # the script has not created it yet
+        self.assertEqual(self.meta(started["task_id"])["worktree"], True)
+        self.wait_finished(started["task_id"])
+        args = self.stub_args(started["task_id"])
+        self.assertEqual(args["worktree"], "1")
+        self.assertEqual(args["worktree_name"], "fix-auth")
+        view = server.task_view(server.load_config(), started["task_id"])
+        self.assertEqual(view["worktree"], True)
+        self.assertEqual(view["worktree_name"], "fix-auth")
+        self.assertIn("fix-auth", view["worktree_path"])
+
+    def test_running_status_reports_worktree_path_from_the_log(self):
+        os.environ["STUB_SLEEP"] = "2"
+        task_id = self.start(worktree=True)["task_id"]
+        view = self.running_view(task_id)
+        self.assertEqual(view["worktree"], True)
+        self.assertNotIn("worktree_name", view)
+        self.assertIn("worktree_path", view)
+        self.assertEqual(self.wait_finished(task_id)["status"], "done")
+
+    def test_omitting_worktree_keeps_the_old_shape(self):
+        task_id = self.start()["task_id"]
+        self.assertNotIn("worktree", self.meta(task_id))
+        self.wait_finished(task_id)
+        args = self.stub_args(task_id)
+        self.assertEqual(args["worktree"], "<unset>")
+        self.assertEqual(args["worktree_name"], "<unset>")
+        view = server.task_view(server.load_config(), task_id)
+        for key in ("worktree", "worktree_name", "worktree_path"):
+            self.assertNotIn(key, view)
+
+    def test_worktree_name_is_validated(self):
+        for bad in ("../escape", "a/b", "wt name"):
+            with self.assertRaisesRegex(server.Refused, "letters, digits"):
+                self.start(worktree=True, worktree_name=bad)
+        with self.assertRaisesRegex(server.Refused, "worktree_name requires worktree"):
+            self.start(worktree_name="solo")
+
+    def test_refused_when_the_script_lacks_support(self):
+        os.environ["STUB_OMIT_FLAGS"] = "--worktree,--worktree-name"
+        with self.assertRaisesRegex(server.Refused, "does not advertise --worktree"):
+            self.start(worktree=True)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(server.check_config(), 0)  # optional capability never fails check_config
+
+
 class ResumeAndCancel(Base):
     def test_resume_after_done_timeout_and_failed(self):
         first = self.start()["task_id"]
@@ -426,7 +479,10 @@ class ToolsAndConfig(Base):
         self.assertEqual(wire[3]["readOnlyHint"], True)
         self.assertEqual(wire[4]["destructiveHint"], True)
         start_props = tools[1].input_schema["properties"]
-        self.assertEqual(set(start_props.keys()), {"role", "title", "brief", "cwd", "timeout_seconds", "resume_task"})
+        self.assertEqual(
+            set(start_props.keys()),
+            {"role", "title", "brief", "cwd", "timeout_seconds", "resume_task", "worktree", "worktree_name"},
+        )
 
     def test_check_config_validates_flags_and_roles(self):
         out = io.StringIO()

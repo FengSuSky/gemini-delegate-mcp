@@ -44,6 +44,9 @@ from pydantic import Field
 BASE_DIR = Path(__file__).resolve().parent
 TASK_ID_RE = re.compile(r"^\d{8}T\d{6}Z-[0-9a-f]{8}$")
 SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_.\-]{1,200}$")
+# run_delegate.sh turns --worktree-name into a path component; keep it to one safe one.
+WORKTREE_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+WORKTREE_LOG_RE = re.compile(r"^\[DELEGATE\] worktree: (.+)$", re.MULTILINE)
 # The verdict the delegation protocol asks the agent to end with; models add bold, a bullet or a full stop.
 STATUS_LINE_RE = re.compile(r"^\s*(?:[-*>]\s*)?\**\s*STATUS\s*\**\s*[:：]\s*\**\s*(done|partial|blocked)\b", re.I)
 RESUMABLE_STATUSES = ("done", "timeout", "failed")
@@ -401,6 +404,9 @@ def parse_output(path: Path) -> tuple[str, dict[str, Any]]:
     session_id = data.get("session_id") or data.get("conversation_id")
     if isinstance(session_id, str) and SESSION_ID_RE.match(session_id):
         info["session_id"] = session_id
+    worktree_path = data.get("worktree_path")
+    if isinstance(worktree_path, str) and worktree_path.strip():
+        info["worktree_path"] = worktree_path
     text = data.get("result") or data.get("response") or ""
     if not isinstance(text, str):
         text = json.dumps(text, ensure_ascii=False)
@@ -424,12 +430,20 @@ def task_view(cfg: dict[str, Any], task_id: str, offset: int = 0, max_chars: int
         "timeout_seconds": meta.get("timeout_seconds"),
         "exit_code": meta.get("exit_code"),
     }
+    if meta.get("worktree"):
+        view["worktree"] = True
+        if meta.get("worktree_name"):
+            view["worktree_name"] = meta["worktree_name"]
     if meta.get("changes"):
         view["changes"] = meta["changes"]
     text, info = parse_output(path)
     view.update(info)
     if "session_id" not in view and SESSION_ID_RE.match(meta.get("session_id") or ""):
         view["session_id"] = meta["session_id"]  # allocated up front, so a timed-out run can still be continued
+    if meta.get("worktree") and "worktree_path" not in view:
+        found = WORKTREE_LOG_RE.search(log_tail(path, limit=4000))
+        if found:
+            view["worktree_path"] = found.group(1).strip()  # the script logs it before the result JSON exists
     if meta.get("error"):
         view["error"] = meta["error"]
     if meta.get("status") == "running":
@@ -648,6 +662,8 @@ def delegate_command(
     timeout: int,
     session_id: str | None,
     resumed: bool = False,
+    worktree: bool = False,
+    worktree_name: str | None = None,
 ) -> list[str]:
     command = [
         "/bin/bash",
@@ -665,11 +681,21 @@ def delegate_command(
         command += ["--test-cmd", cfg["test_cmd"]]
     if not cfg["allow_fallback"]:
         command += ["--fallback", "none"]
+    if worktree:
+        command.append("--worktree")
+        if worktree_name:
+            command += ["--worktree-name", worktree_name]
     command += ["--timeout", f"{timeout}s"]
     if session_id:
         # --session-id also keeps the session on disk, which is what makes a timed-out run resumable.
         command += ["--resume" if resumed else "--session-id", session_id]
     return command
+
+
+def script_supports(cfg: dict[str, Any], flag: str) -> bool:
+    """Whether the installed run_delegate.sh advertises flag, the same probe check_config uses."""
+    code, help_text = delegate_help(cfg)
+    return code == 0 and flag in help_text
 
 
 def launch_command(cfg: dict[str, Any], path: Path) -> list[str]:
@@ -686,12 +712,27 @@ def start_task(
     cwd: str,
     timeout_seconds: int | None = None,
     resume_task: str | None = None,
+    worktree: bool = False,
+    worktree_name: str | None = None,
 ) -> dict[str, Any]:
     cfg = load_config()
     if role not in cfg["allowed_roles"]:
         raise Refused(
             f"Role '{role}' is not open to Gemini. Open roles: {cfg['allowed_roles']} "
             "(add more in allowed_roles in config.json)."
+        )
+    if worktree_name:
+        if not worktree:
+            raise Refused("worktree_name requires worktree=true.")
+        if not WORKTREE_NAME_RE.fullmatch(worktree_name):
+            raise Refused(
+                "worktree_name may only contain letters, digits, dot, underscore and hyphen "
+                f"(got '{worktree_name}')."
+            )
+    if worktree and not script_supports(cfg, "--worktree"):
+        raise Refused(
+            f"{cfg['run_delegate']} does not advertise --worktree; update multi-agent-delegation-kit "
+            f"to use worktree=true. {DELEGATE_KIT_GUIDE}"
         )
     path = resolve_cwd(cfg, cwd)
     brief = (brief or "").strip()
@@ -752,9 +793,12 @@ def start_task(
                 "session_id": session_id or "",
                 "target": target,
                 "command": delegate_command(
-                    cfg, role, run_cwd, task_dir, timeout, session_id, bool(resume_task)
+                    cfg, role, run_cwd, task_dir, timeout, session_id, bool(resume_task), worktree, worktree_name
                 ),
             }
+            if worktree:
+                meta["worktree"] = True
+                meta["worktree_name"] = worktree_name or ""
             write_meta(task_dir, meta)
             with open(task_dir / "runner.log", "ab") as runner_log:
                 proc = subprocess.Popen(
@@ -773,7 +817,7 @@ def start_task(
         update_meta(task_dir, pid=proc.pid)
 
     log(f"started {task_id} role={role} target={target['harness']}:{target['model']} cwd={run_cwd}")
-    return {
+    result: dict[str, Any] = {
         "task_id": task_id,
         "status": "running",
         "role": role,
@@ -784,6 +828,12 @@ def start_task(
         "brief_preview": brief[:500],
         "next": f"Call delegate_check with task_id='{task_id}' and wait_seconds={MAX_WAIT_SECONDS}.",
     }
+    if worktree:
+        result["worktree"] = True
+        if worktree_name:
+            result["worktree_name"] = worktree_name
+        result["next"] += " The worktree path shows up in delegate_check as worktree_path once the script creates it."
+    return result
 
 
 def terminate_group(pid: int | None, exited: Callable[[], bool] | None = None) -> None:
@@ -1058,7 +1108,10 @@ def local_exec(
         "'## Report back' (at most 5 lines: what changed, why, the last line of the acceptance command, "
         "then a final line 'STATUS: done', 'STATUS: partial' or 'STATUS: blocked'). "
         "The agent may edit files in cwd and run the configured test command there. "
-        "cwd must be one of the directories the user has opened for delegation."
+        "cwd must be one of the directories the user has opened for delegation. "
+        "worktree=true runs the agent in a fresh git worktree created by run_delegate.sh instead of "
+        "cwd itself (optional worktree_name, letters/digits/dot/underscore/hyphen only); "
+        "delegate_check then reports the actual path as worktree_path."
     ),
 )
 def delegate_start(
@@ -1075,8 +1128,17 @@ def delegate_start(
         description="Task id of an earlier task (status done, timeout or failed) whose agent session "
         "should be continued (same directory only). Omit to start a fresh session.",
     ),
+    worktree: bool = Field(
+        default=False,
+        description="Create a fresh git worktree for this task instead of working in cwd directly. "
+        "Refused when the installed run_delegate.sh does not support --worktree.",
+    ),
+    worktree_name: str | None = Field(
+        default=None,
+        description="Name of that worktree (letters, digits, dot, underscore, hyphen). Requires worktree=true.",
+    ),
 ) -> dict[str, Any]:
-    return attempt(start_task, role, title, brief, cwd, timeout_seconds, resume_task)
+    return attempt(start_task, role, title, brief, cwd, timeout_seconds, resume_task, worktree, worktree_name)
 
 
 @server.tool(
@@ -1092,7 +1154,8 @@ def delegate_start(
         "Get the status and output of a delegated task. It waits up to wait_seconds when the task is "
         "still running, so call it with wait_seconds=15 (at most 20) instead of polling in a tight loop. "
         "While it runs, progress lists the agent's recent tool calls (and any permission denials); "
-        "when finished in a git repo, includes a structured 'changes' summary. "
+        "when finished in a git repo, includes a structured 'changes' summary; "
+        "a task started with worktree=true reports the worktree it runs in as worktree_path. "
         "Output is paged: while output.truncated is true, call again with "
         "offset = output.offset + output.returned_chars. When status is 'failed', read "
         "failed.attempts and failed.next and tell the user; do not retry in a loop. "
@@ -1198,6 +1261,12 @@ def check_config() -> int:
     shown["allowed_dirs"] = [str(path) for path in cfg["allowed_dirs"]]
     shown["resolved_roles"] = resolved
     print(json.dumps(shown, indent=2, ensure_ascii=False))
+    if code != 0 or "--worktree" not in help_text:
+        print(
+            "note: delegate_start(worktree=true) is unavailable; "
+            f"{cfg['run_delegate']} does not support --worktree.",
+            file=sys.stderr,
+        )
     python = BASE_DIR / ".venv" / "bin" / "python"
     print("\nGemini app -> Settings -> Connectors -> add a custom local MCP server:")
     print("  Name:       gemini-delegate")

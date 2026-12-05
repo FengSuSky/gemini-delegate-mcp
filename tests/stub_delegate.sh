@@ -6,6 +6,8 @@
 #   --role hang       spawn a grandchild (its pid in <out>.grandchild.pid) and sleep, to exercise the
 #                     timeout and cancel kills
 #   --resolve-only    answer with a fixed target
+#   --worktree [--worktree-name <n>]  pretend to create a worktree: log "[DELEGATE] worktree: <path>"
+#                     to stderr and record worktree_path in the result JSON
 #   --help            print the flags run_delegate.sh accepts and exit (check_config probes this)
 #
 #   STUB_SLEEP    seconds the coder role works before writing its result
@@ -24,6 +26,8 @@ session_id=""
 keep="0"
 no_skills="0"
 strict_mcp="0"
+worktree=""
+worktree_name=""
 resolve=""
 show_help="0"
 
@@ -40,6 +44,8 @@ while [[ $# -gt 0 ]]; do
     --session-id) session_id="$2"; keep="1"; shift 2 ;;
     --no-skills) no_skills="1"; shift 1 ;;
     --strict-mcp) strict_mcp="1"; shift 1 ;;
+    --worktree) worktree="1"; shift 1 ;;
+    --worktree-name) worktree_name="$2"; shift 2 ;;
     --fallback) fallback="$2"; shift 2 ;;
     --test-cmd) test_cmd="$2"; shift 2 ;;
     --resolve-only) resolve="1"; shift 1 ;;
@@ -51,7 +57,7 @@ if [[ "$show_help" == "1" ]]; then
   omitted=" ${STUB_OMIT_FLAGS:-} "
   omitted="${omitted//,/ }"
   for flag in --role --dir --brief --out --resolve-only --test-cmd --fallback --timeout \
-    --session-id --resume --keep-session --no-skills --strict-mcp; do
+    --session-id --resume --keep-session --no-skills --strict-mcp --worktree --worktree-name; do
     if [[ "$omitted" != *" $flag "* ]]; then
       printf '  %s\n' "$flag"
     fi
@@ -65,10 +71,20 @@ if [[ -n "$resolve" ]]; then
 fi
 
 task_dir="$(dirname "$out")"
-printf 'role=%s\nfallback=%s\ntest_cmd=%s\nresume=%s\nsession_id=%s\nkeep=%s\nno_skills=%s\nstrict_mcp=%s\nbrief_bytes=%s\n' \
+printf 'role=%s\nfallback=%s\ntest_cmd=%s\nresume=%s\nsession_id=%s\nkeep=%s\nno_skills=%s\nstrict_mcp=%s\nworktree=%s\nworktree_name=%s\nbrief_bytes=%s\n' \
   "$role" "${fallback:-<unset>}" "${test_cmd:-<unset>}" "${resume:-}" "${session_id:-}" "$keep" "$no_skills" "$strict_mcp" \
+  "${worktree:-<unset>}" "${worktree_name:-<unset>}" \
   "$(wc -c < "$brief" | tr -d ' ')" > "${task_dir}/stub-args.txt"
 echo "stub delegate stderr noise" >&2
+
+# Mimic run_delegate.sh's worktree handling: log the path early (runner.log picks it up
+# mid-run) and record worktree_path in the result JSON.
+wt_extra=""
+if [[ "$worktree" == "1" ]]; then
+  wt_path="${task_dir}/.trees/${worktree_name:-auto}"
+  echo "[DELEGATE] worktree: $wt_path" >&2
+  wt_extra=",\"worktree_path\":\"${wt_path}\""
+fi
 
 case "$role" in
   fail)
@@ -102,5 +118,5 @@ result="$(python3 -c 'import json, sys; print(json.dumps(sys.stdin.read())[1:-1]
 if [[ -n "${STUB_OUTCOME:-}" ]]; then
   result="${result}\\n\\nSTATUS: ${STUB_OUTCOME}"
 fi
-printf '{"type":"result","subtype":"success","is_error":false,"num_turns":3,"duration_ms":1200,"total_cost_usd":0,"session_id":"%s","permission_denials":[],"result":"%s"}\n' \
-  "${session_id:-${resume:-stub-session-123}}" "$result" > "$out"
+printf '{"type":"result","subtype":"success","is_error":false,"num_turns":3,"duration_ms":1200,"total_cost_usd":0,"session_id":"%s","permission_denials":[],"result":"%s"%s}\n' \
+  "${session_id:-${resume:-stub-session-123}}" "$result" "$wt_extra" > "$out"

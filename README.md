@@ -47,8 +47,8 @@ python3 -m venv .venv
 | 工具 | 作用 | Gemini 侧的性质 |
 |---|---|---|
 | `local_exec` | 同步跑一条短命令（默认 20 秒、上限 20 秒），返回退出码、stdout、stderr；输出按 `max_chars` 保留尾部 | 执行本机命令，`destructiveHint=false`，目录受白名单约束 |
-| `delegate_start` | 把一份简报派给本地 agent，立即返回 `task_id` | 写操作，默认 `destructiveHint=false` 避免重复弹窗，安全由先审简报与白名单把关 |
-| `delegate_check` | 查进度和结果（`wait_seconds` 默认 15 秒、上限 20 秒，避免客户端超时）；运行中解析 `out.json.events.jsonl` 实时进度，结束时附带结构化 Git `changes` 摘要 | 只读 |
+| `delegate_start` | 把一份简报派给本地 agent，立即返回 `task_id`。可选 `worktree=true`（及 `worktree_name`，仅限 `[A-Za-z0-9._-]`）让 `run_delegate.sh` 在新建 git worktree 里干活：脚本 `--help` 不透出 `--worktree` 时任务直接拒绝并提示升级 kit，实际路径事后以 `worktree_path` 透出 | 写操作，默认 `destructiveHint=false` 避免重复弹窗，安全由先审简报与白名单把关 |
+| `delegate_check` | 查进度和结果（`wait_seconds` 默认 15 秒、上限 20 秒，避免客户端超时）；运行中解析 `out.json.events.jsonl` 实时进度，结束时附带结构化 Git `changes` 摘要；worktree 任务透出 `worktree_path` | 只读 |
 | `delegate_list` | 列出最近的任务 | 只读 |
 | `delegate_cancel` | 立即终止运行中的任务及子进程组，释放目录锁并汇报已产生的 Git 改动；已结束的任务原样返回 `outcome=already_terminal` | 会终止进程，标记为破坏性操作 |
 
@@ -66,7 +66,9 @@ python3 -m venv .venv
 - **角色**：默认只有 `coder`。会动 AGY 额度的 `scout` / `fast` / `heavy` / `architect` 要手动加。
 - **降级**：`run_delegate.sh` 失败时默认会降到 `fast`（AGY）。这里默认传 `--fallback none`，失败就返回失败报告。
 - **并发**：最多 2 个任务同时跑；同一个 git 工作树（含其子目录）同时只允许 1 个。
-  独立的 git worktree 各有自己的顶层目录，可以并行。
+  独立的 git worktree 各有自己的顶层目录，可以并行。`delegate_start(worktree=true)` 会把
+  `--worktree`（可选 `--worktree-name`）传给 `run_delegate.sh`，由脚本创建 worktree 并在结果
+  JSON 里回报 `worktree_path`；已安装脚本不认识该参数时启动即拒绝，不会让任务跑到一半失败。
 - **命令**：`test_cmd` 里的每个前缀各成一条 `Bash(<前缀>:*)` 规则，coder 只能运行这些命令，加上读写目录内的文件。
   为空时沿用 `run_delegate.sh` 自己的默认值（只有 `python3`，在 Node / uv / Go 项目里跑不了测试）。
   这个值只来自 `config.json`，模型没有任何参数可以改它。
