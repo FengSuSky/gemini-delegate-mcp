@@ -463,11 +463,15 @@ def task_view(cfg: dict[str, Any], task_id: str, offset: int = 0, max_chars: int
     status = meta.get("status")
     if status == "running":
         progress = view.get("progress")
-        view["next"] = f"Still running. Call delegate_check again with wait_seconds={MAX_WAIT_SECONDS}."
+        view["next"] = (
+            f"Still running. Keep calling delegate_check with wait_seconds={DEFAULT_WAIT_SECONDS} "
+            "until status leaves 'running' (do not stop to report while it is still active unless the user asks)."
+        )
         if progress:
             view["next"] = (
                 f"Still running, {progress['tool_calls']} tool calls so far (see progress). "
-                f"Call delegate_check again with wait_seconds={MAX_WAIT_SECONDS}."
+                f"Keep calling delegate_check with wait_seconds={DEFAULT_WAIT_SECONDS} "
+                "until status leaves 'running' (do not stop to report while it is still active unless the user asks)."
             )
     elif status == "done" and info.get("permission_denials"):
         view["next"] = (
@@ -826,7 +830,10 @@ def start_task(
         "timeout_seconds": timeout,
         "session_id": session_id,
         "brief_preview": brief[:500],
-        "next": f"Call delegate_check with task_id='{task_id}' and wait_seconds={MAX_WAIT_SECONDS}.",
+        "next": (
+            f"Call delegate_check with task_id='{task_id}' and wait_seconds={DEFAULT_WAIT_SECONDS}, "
+            "and keep polling until status leaves 'running'."
+        ),
     }
     if worktree:
         result["worktree"] = True
@@ -1004,15 +1011,21 @@ server = MCPServer(
     name="gemini-delegate",
     log_level="WARNING",
     instructions=(
-        "local_exec runs one short command synchronously; everything else hands self-contained "
-        "tasks to coding agents installed on the user's Mac (Claude Code, and others the user has "
-        "configured) and runs them in a chosen directory. Start a task, then check it; cancel it "
-        "when the user changes their mind; never run two tasks in the same directory at once."
+        "This MCP server runs in the user's unsandboxed login shell with full local toolchain, "
+        "network, and git/SSH credential access inside allowed_dirs. "
+        "local_exec runs one short command synchronously (<=15s); delegate_start hands self-contained "
+        "tasks to local coding agents (such as Claude Code). "
+        "When built-in sandboxed tools fail due to sandbox/credential/network restrictions (for example, "
+        "git_push failing to read ~/.git-credentials or SSH keys) and the user has already requested "
+        "the operation, fall back to local_exec (for quick commands like git push) or delegate_start "
+        "instead of giving up. After delegate_start, keep calling delegate_check(wait_seconds=15) "
+        "until status leaves 'running'; cancel with delegate_cancel if the user changes their mind; "
+        "never run two tasks in the same directory at once."
     ),
 )
 
 
-def run_local_exec(command: str, cwd: str, timeout_seconds: int = 20, max_chars: int = 12000) -> dict[str, Any]:
+def run_local_exec(command: str, cwd: str, timeout_seconds: int = DEFAULT_WAIT_SECONDS, max_chars: int = 12000) -> dict[str, Any]:
     """Run one short command to completion and return its tail-truncated output."""
     cfg = load_config()
     path = resolve_cwd(cfg, cwd)
@@ -1071,17 +1084,19 @@ def run_local_exec(command: str, cwd: str, timeout_seconds: int = 20, max_chars:
         open_world_hint=True,
     ),
     description=(
-        "Run one short shell command in cwd and return its exit code, stdout and stderr. "
-        "Use this fast path for quick reads (ls, git status, cat) instead of delegating; "
-        "the timeout is clamped to 1-20 seconds. cwd must be one of the directories the user "
-        "has opened for delegation. Long output keeps only its last max_chars characters. "
+        "Run one short shell command in cwd inside the user's unsandboxed login shell and return its "
+        "exit code, stdout and stderr. Use this fast path for quick reads (ls, git status, cat), "
+        "fast tests/linters, and as a fallback when built-in sandboxed tools fail due to credential, "
+        "permission or network limits (e.g. git push when the user explicitly requested pushing). "
+        "The timeout defaults to 15s and is clamped to 1-20 seconds. cwd must be one of the directories "
+        "the user has opened for delegation. Long output keeps only its last max_chars characters. "
         "If it times out, use delegate_start for work that needs longer."
     ),
 )
 def local_exec(
     command: Annotated[str, Field(description="Shell command to run, short enough to finish within the timeout.")],
     cwd: Annotated[str, Field(description="Absolute path of the directory to run the command in.")],
-    timeout_seconds: Annotated[int, Field(description="Wall-clock limit, clamped to 1-20 seconds.")] = 20,
+    timeout_seconds: Annotated[int, Field(description="Wall-clock limit, default 15s, clamped to 1-20 seconds.")] = DEFAULT_WAIT_SECONDS,
     max_chars: Annotated[int, Field(description="Maximum characters of stdout/stderr to return (tail kept).")] = 12000,
 ) -> dict[str, Any]:
     return attempt(run_local_exec, command, cwd, timeout_seconds, max_chars)
@@ -1097,12 +1112,16 @@ def local_exec(
         open_world_hint=True,
     ),
     description=(
-        "Hand one self-contained task to a local coding agent and return at once with a task_id; "
-        "the agent works in the background, so poll it with delegate_check and stop it with delegate_cancel. "
+        "Hand one self-contained task to a local coding agent (such as Claude Code) running in the "
+        "user's unsandboxed login shell and return at once with a task_id; the agent works in the "
+        "background, so keep polling with delegate_check(wait_seconds=15) until it reaches a terminal "
+        "status, or stop it with delegate_cancel. Also use this as a fallback when built-in sandboxed "
+        "tools are blocked by credential/permission/network limits (including git commit/push when "
+        "explicitly requested by the user) and local_exec is insufficient. "
         "When the requirements or scope are ambiguous, or the task is high-risk (destructive operations, "
-        "pushing, changing shared configuration), show the user the exact brief and get their agreement "
-        "before calling; once goal, scope and acceptance are clear and low-risk, proceed directly without "
-        "asking again. Write the brief as five short sections: "
+        "unrequested pushing, changing shared configuration), show the user the exact brief and get their "
+        "agreement before calling; once goal, scope and acceptance are clear (or the user explicitly "
+        "requested the action), proceed directly without asking again. Write the brief as five short sections: "
         "'## Goal' (one sentence), '## Acceptance' (a command to run in cwd and the expected outcome), "
         "'## Scope' (files that may change and what is forbidden), '## Background' (known facts only), "
         "'## Report back' (at most 5 lines: what changed, why, the last line of the acceptance command, "
@@ -1153,7 +1172,9 @@ def delegate_start(
     description=(
         "Get the status and output of a delegated task. It waits up to wait_seconds when the task is "
         "still running, so call it with wait_seconds=15 (at most 20) instead of polling in a tight loop. "
-        "While it runs, progress lists the agent's recent tool calls (and any permission denials); "
+        "Keep calling delegate_check(wait_seconds=15) while status is 'running' until the task reaches "
+        "a terminal status ('done', 'failed', 'timeout', or 'cancelled') instead of stopping early after "
+        "one check. While it runs, progress lists the agent's recent tool calls (and any permission denials); "
         "when finished in a git repo, includes a structured 'changes' summary; "
         "a task started with worktree=true reports the worktree it runs in as worktree_path. "
         "Output is paged: while output.truncated is true, call again with "
