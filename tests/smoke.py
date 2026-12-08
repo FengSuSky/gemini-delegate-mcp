@@ -44,15 +44,20 @@ def payload(result):
     return result.structured_content
 
 
-def connect(config: Path, sleep: int, outcome: str = ""):
-    env = {**GUI_ENV, "GDM_CONFIG": str(config), "STUB_SLEEP": str(sleep)}
+def connect(config: Path, state: Path, sleep: int, outcome: str = ""):
+    env = {
+        **GUI_ENV,
+        "GDM_CONFIG": str(config),
+        "STUB_RECORD_DIR": str(state),
+        "STUB_SLEEP": str(sleep),
+    }
     if outcome:
         env["STUB_OUTCOME"] = outcome
     return stdio_client(StdioServerParameters(command=str(PYTHON), args=[str(SERVER)], env=env))
 
 
-def stub_args(state: Path, task_id: str):
-    text = (state / task_id / "stub-args.txt").read_text(encoding="utf-8")
+def stub_args(state: Path, session: str):
+    text = (state / f"{session}.args").read_text(encoding="utf-8")
     return dict(line.split("=", 1) for line in text.splitlines())
 
 
@@ -80,7 +85,8 @@ async def main() -> None:
                 "allowed_dirs": [str(work)],
                 "allowed_roles": ["coder"],
                 "login_shell": True,
-                "run_delegate": str(HERE / "stub_delegate.sh"),
+                "claude_bin": str(HERE / "stub_claude.sh"),
+                "model": "stub",
                 "state_dir": str(state),
             }
         ),
@@ -88,7 +94,7 @@ async def main() -> None:
     )
     first_task = None
     try:
-        async with connect(config, sleep=3, outcome="done") as (read_stream, write_stream):
+        async with connect(config, state, sleep=3, outcome="done") as (read_stream, write_stream):
             async with ClientSession(read_stream, write_stream) as session:
                 hello = await session.initialize()
                 tools = (await session.list_tools()).tools
@@ -137,10 +143,10 @@ async def main() -> None:
                 assert resumed["session_id"] == session_id, resumed
                 follow = payload(await session.call_tool("delegate_check", {"task_id": resumed["task_id"], "wait_seconds": 20}))
                 assert follow["status"] == "done", follow
-                assert stub_args(state, resumed["task_id"])["resume"] == session_id
+                assert stub_args(state, session_id)["resume"] == session_id
 
         # 4. Cancel from a fresh server process
-        async with connect(config, sleep=30) as (read_stream, write_stream):
+        async with connect(config, state, sleep=30) as (read_stream, write_stream):
             async with ClientSession(read_stream, write_stream) as session:
                 await session.initialize()
                 started = payload(await session.call_tool("delegate_start", {**START, "cwd": str(work)}))
@@ -151,7 +157,7 @@ async def main() -> None:
                 assert again["outcome"] == "already_terminal" and again["cancelled"] is False, again
 
         # 5. State survives server restart
-        async with connect(config, sleep=1) as (read_stream, write_stream):
+        async with connect(config, state, sleep=1) as (read_stream, write_stream):
             async with ClientSession(read_stream, write_stream) as session:
                 await session.initialize()
                 again = payload(await session.call_tool("delegate_check", {"task_id": first_task}))

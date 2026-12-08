@@ -1,4 +1,4 @@
-"""Guardrail, local_exec, and lifecycle tests for server.py, driven through a stub delegate.
+"""Guardrail, local_exec, and lifecycle tests for server.py, driven through a stub Claude CLI.
 
 Run:  .venv/bin/python -m unittest discover -s tests -v
 """
@@ -29,7 +29,7 @@ import server  # noqa: E402
 TMP_ROOT = HERE / ".tmp"  # under $HOME: delegation outside it is refused by design
 LONG_BRIEF = "line\n" * 400
 ORPHAN = "20260101T000000Z-00000000"
-ENV_KEYS = ("GDM_CONFIG", "STUB_SLEEP", "STUB_OUTCOME", "STUB_EVENTS", "STUB_OMIT_FLAGS")
+ENV_KEYS = ("GDM_CONFIG", "STUB_SLEEP", "STUB_OUTCOME", "STUB_EVENTS", "STUB_RECORD_DIR")
 
 
 class Base(unittest.TestCase):
@@ -44,27 +44,41 @@ class Base(unittest.TestCase):
         self.cfg_path = self.root / "config.json"
         self.cfg = {
             "allowed_dirs": [str(self.work)],
-            "allowed_roles": ["coder", "fail", "hang"],
+            "allowed_roles": ["coder", "fail", "hang", "denied"],
             "max_concurrent": 2,
             "min_timeout_seconds": 1,
             "default_timeout_seconds": 60,
             "max_timeout_seconds": 120,
             "max_brief_chars": 20000,
-            "allow_fallback": False,
             "keep_session": True,
             "retention_days": 14,
             "login_shell": False,
-            "run_delegate": str(HERE / "stub_delegate.sh"),
+            "claude_bin": str(HERE / "stub_claude.sh"),
+            "model": "stub",
+            "effort": "high",
+            "no_skills": False,
+            "strict_mcp": False,
+            "max_budget_usd": "",
+            "role_overrides": {
+                "fail": {"model": "stub-fail"},
+                "hang": {"model": "stub-hang"},
+                "denied": {"model": "stub-denied"},
+            },
             "state_dir": str(self.state),
         }
         self.save_config()
         self.saved_env = {key: os.environ.get(key) for key in ENV_KEYS}
         os.environ["GDM_CONFIG"] = str(self.cfg_path)
-        for key in ENV_KEYS[1:]:
+        os.environ["STUB_RECORD_DIR"] = str(self.state)
+        for key in ("STUB_SLEEP", "STUB_OUTCOME", "STUB_EVENTS"):
             os.environ.pop(key, None)
 
     def tearDown(self):
+        wt_root = Path(os.environ.get("TMPDIR") or "/tmp") / "delegate-worktrees"
         for path, meta in server.task_dirs({"state_dir": self.state}):
+            worktree_path = meta.get("worktree_path")
+            if worktree_path and server.is_under(Path(worktree_path), wt_root):
+                shutil.rmtree(worktree_path, ignore_errors=True)
             if meta.get("status") == "running":
                 for key in ("child_pid", "pid"):
                     server.terminate_group(meta.get(key))
@@ -104,7 +118,7 @@ class Base(unittest.TestCase):
                 self.assertEqual(view["status"], "running", view)
                 return view
             time.sleep(0.05)
-        self.fail("the delegate was never launched")
+        self.fail("claude was never launched")
 
     def eventually(self, condition, timeout=10, message="condition was not met in time"):
         deadline = time.time() + timeout
@@ -116,15 +130,17 @@ class Base(unittest.TestCase):
         self.fail(message)
 
     def stub_args(self, task_id):
-        text = (self.state / task_id / "stub-args.txt").read_text(encoding="utf-8")
+        session = self.meta(task_id)["session_id"]
+        text = (self.state / f"{session}.args").read_text(encoding="utf-8")
         return dict(line.split("=", 1) for line in text.splitlines())
 
     def meta(self, task_id):
         return json.loads((self.state / task_id / "meta.json").read_text(encoding="utf-8"))
 
     def grandchild(self, task_id):
+        session = self.meta(task_id)["session_id"]
         try:
-            return int((self.state / task_id / "out.json.grandchild.pid").read_text(encoding="utf-8").strip())
+            return int((self.state / f"{session}.grandchild.pid").read_text(encoding="utf-8").strip())
         except (OSError, ValueError):
             return None
 
@@ -188,7 +204,9 @@ class StartAndCheck(Base):
         started = self.start()
         self.assertLess(time.time() - started_at, 3)
         self.assertEqual(started["status"], "running")
-        self.assertEqual(started["target"]["harness"], "stub")
+        self.assertEqual(started["target"]["harness"], "claude")
+        self.assertEqual(started["target"]["model"], "stub")
+        self.assertEqual(started["action_required"], "keep_polling")
         self.assertTrue(server.TASK_ID_RE.match(started["task_id"]))
         self.assertEqual(started["session_id"], self.meta(started["task_id"])["session_id"])
 
@@ -200,25 +218,32 @@ class StartAndCheck(Base):
         self.assertFalse(view["output"]["truncated"])
         self.assertNotIn("outcome", view)
         self.assertNotIn("progress", view)
+        self.assertEqual(view["action_required"], "verify_and_report")
 
-    def test_brief_reaches_the_delegate_verbatim_without_fallback(self):
+    def test_brief_reaches_claude_verbatim_on_stdin(self):
         brief = "## Goal\nit's \"quoted\" $(not expanded) `no command`\n\n尾行"
         task_id = self.start(brief=brief)["task_id"]
         view = self.wait_finished(task_id)
         self.assertEqual(view["output"]["text"], brief)
         args = self.stub_args(task_id)
-        self.assertEqual(args["fallback"], "none")
-        self.assertEqual(args["keep"], "1")
         self.assertEqual(args["resume"], "")
         self.assertEqual(args["session_id"], self.meta(task_id)["session_id"])
-        self.assertEqual(args["test_cmd"], "<unset>")
+        self.assertEqual(args["model"], "stub")
+        self.assertEqual(args["effort"], "high")
+        self.assertEqual(args["permission_mode"], "acceptEdits")
+        self.assertIn("Read", args["allowed_tools"])
+        self.assertEqual(args["max_budget_usd"], "<unset>")
+        self.assertEqual(args["system_prompt_has_needs_input"], "1")
 
-    def test_command_prefixes_come_from_the_config_and_nowhere_else(self):
+    def test_command_prefixes_become_bash_rules(self):
         prefixes = "pytest,node --test,git status"
         self.save_config(test_cmd=prefixes)
         task_id = self.start()["task_id"]
         self.wait_finished(task_id)
-        self.assertEqual(self.stub_args(task_id)["test_cmd"], prefixes)
+        allowed = self.stub_args(task_id)["allowed_tools"]
+        for rule in ("Bash(pytest:*)", "Bash(node --test:*)", "Bash(git status:*)"):
+            self.assertIn(rule, allowed)
+        self.assertNotIn("Bash(:*)", allowed)
         with self.assertRaises(TypeError):
             self.start(test_cmd="rm,git push")
         self.cfg_path.write_text(json.dumps({**self.cfg, "test_cmd": ["ls"]}), encoding="utf-8")
@@ -226,11 +251,26 @@ class StartAndCheck(Base):
         self.assertEqual(refused["status"], "refused")
         self.assertIn("test_cmd must be a single line", refused["reason"])
 
-    def test_fallback_flag_follows_the_config(self):
-        self.save_config(allow_fallback=True)
+    def test_deprecated_kit_keys_are_tolerated(self):
+        self.save_config(run_delegate="/nowhere/run_delegate.sh", allow_fallback=False)
+        cfg = server.load_config()  # must not raise on the unknown-to-new-schema keys
+        self.assertEqual(cfg["claude_bin"], str(HERE / "stub_claude.sh"))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(server.check_config(), 0)
+        shown, _ = json.JSONDecoder().raw_decode(out.getvalue())
+        self.assertNotIn("run_delegate", shown)
+
+    def test_optional_claude_flags_follow_config(self):
+        self.save_config(no_skills=True, strict_mcp=True, max_budget_usd="1.5")
         task_id = self.start()["task_id"]
         self.wait_finished(task_id)
-        self.assertEqual(self.stub_args(task_id)["fallback"], "<unset>")
+        args = self.stub_args(task_id)
+        self.assertEqual((args["no_skills"], args["strict_mcp"], args["max_budget_usd"]), ("1", "1", "1.5"))
+        self.save_config(max_budget_usd="none")
+        second = self.start()["task_id"]
+        self.wait_finished(second)
+        self.assertEqual(self.stub_args(second)["max_budget_usd"], "<unset>")
 
     def test_timeout_is_clamped_to_the_configured_range(self):
         high = self.start(timeout_seconds=99999)
@@ -244,20 +284,22 @@ class StartAndCheck(Base):
         self.wait_finished(default["task_id"])
         self.assertEqual(default["timeout_seconds"], 60)
 
-    def test_failure_report_surfaces_each_attempt(self):
+    def test_failure_report_surfaces_the_claude_error(self):
         task_id = self.start(role="fail")["task_id"]
         view = self.wait_finished(task_id)
         self.assertEqual(view["status"], "failed")
         self.assertEqual(view["exit_code"], 1)
-        self.assertEqual(view["failed"]["attempts"][0]["reason"], "quota or API error: 429")
-        self.assertIn("Every channel failed", view["failed"]["next"])
+        self.assertIs(view["is_error"], True)
+        self.assertIn("429", view["output"]["text"])
+        self.assertEqual(view["action_required"], "report_to_user")
 
     def test_a_task_past_its_deadline_is_stopped_with_its_children(self):
         task_id = self.start(role="hang", timeout_seconds=1)["task_id"]
         view = self.wait_finished(task_id, timeout=15)
         self.assertEqual(view["status"], "timeout")
-        self.assertIsNotNone(self.grandchild(task_id), "the delegate never spawned its grandchild")
-        self.assertFalse(server.pid_alive(self.grandchild(task_id)), "the delegate's grandchild outlived the deadline")
+        self.assertEqual(view["action_required"], "resume_or_report")
+        self.assertIsNotNone(self.grandchild(task_id), "claude never spawned its grandchild")
+        self.assertFalse(server.pid_alive(self.grandchild(task_id)), "claude's grandchild outlived the deadline")
 
     def test_output_is_paged(self):
         task_id = self.start(brief=LONG_BRIEF)["task_id"]
@@ -282,6 +324,7 @@ class ProgressAndOutcome(Base):
         while time.time() < deadline and view is None:
             current = server.task_view(cfg, task_id)
             self.assertEqual(current["status"], "running")
+            self.assertEqual(current["action_required"], "keep_polling")
             if "progress" in current:
                 view = current
             time.sleep(0.1)
@@ -299,52 +342,72 @@ class ProgressAndOutcome(Base):
         self.assertNotIn("progress", self.running_view(task_id))
         self.assertEqual(self.wait_finished(task_id)["status"], "done")
 
-    def test_trailing_status_line_becomes_outcome(self):
+    def test_status_lines_choose_the_outcome_and_action(self):
         os.environ["STUB_OUTCOME"] = "Partial"
         view = self.wait_finished(self.start()["task_id"])
         self.assertEqual(view["status"], "done")
         self.assertEqual(view["outcome"], "partial")
-        self.assertIn("partial", view["next"])
+        self.assertEqual(view["action_required"], "respond_or_escalate")
+        self.assertIn("resume_task", view["next"])
 
         os.environ["STUB_OUTCOME"] = "**blocked**"
         blocked = self.wait_finished(self.start()["task_id"])
         self.assertEqual(blocked["outcome"], "blocked")
-        self.assertIn("blocked", blocked["next"])
+        self.assertEqual(blocked["action_required"], "respond_or_escalate")
+
+        os.environ["STUB_OUTCOME"] = "needs_input"
+        asked = self.wait_finished(self.start()["task_id"])
+        self.assertEqual(asked["outcome"], "needs_input")
+        self.assertEqual(asked["action_required"], "respond_or_escalate")
+
+    def test_permission_denials_require_a_response(self):
+        view = self.wait_finished(self.start(role="denied")["task_id"])
+        self.assertEqual(view["status"], "done")
+        self.assertEqual(view["permission_denials"]["count"], 1)
+        self.assertEqual(view["action_required"], "respond_or_escalate")
 
 
-class WorktreePassthrough(Base):
-    def test_flags_reach_the_delegate_and_the_status(self):
-        started = self.start(worktree=True, worktree_name="fix-auth")
+class Worktree(Base):
+    def test_creates_a_real_detached_worktree_and_runs_there(self):
+        repo = self._init_git_repo("repo")
+        started = self.start(cwd=str(repo), worktree=True, worktree_name="fix-auth")
         self.assertEqual(started["status"], "running")
         self.assertEqual(started["worktree"], True)
         self.assertEqual(started["worktree_name"], "fix-auth")
-        self.assertNotIn("worktree_path", started)  # the script has not created it yet
-        self.assertEqual(self.meta(started["task_id"])["worktree"], True)
-        self.wait_finished(started["task_id"])
-        args = self.stub_args(started["task_id"])
-        self.assertEqual(args["worktree"], "1")
-        self.assertEqual(args["worktree_name"], "fix-auth")
-        view = server.task_view(server.load_config(), started["task_id"])
+        worktree_path = Path(started["worktree_path"])
+        self.assertIn("fix-auth", str(worktree_path))
+        self.assertTrue((worktree_path / ".git").is_file())
+        self.assertEqual(self.meta(started["task_id"])["run_cwd"], str(worktree_path))
+        self.assertEqual(self.meta(started["task_id"])["cwd"], str(repo))
+        view = self.wait_finished(started["task_id"])
+        self.assertEqual(view["status"], "done")
         self.assertEqual(view["worktree"], True)
-        self.assertEqual(view["worktree_name"], "fix-auth")
-        self.assertIn("fix-auth", view["worktree_path"])
+        self.assertEqual(view["worktree_path"], str(worktree_path))
+        self.assertEqual(Path(self.stub_args(started["task_id"])["cwd"]).resolve(), worktree_path.resolve())
+        self.assertTrue(worktree_path.is_dir(), "worktrees must not be auto-deleted")
 
-    def test_running_status_reports_worktree_path_from_the_log(self):
+    def test_status_reports_worktree_path_while_running(self):
+        repo = self._init_git_repo("repo")
         os.environ["STUB_SLEEP"] = "2"
-        task_id = self.start(worktree=True)["task_id"]
-        view = self.running_view(task_id)
-        self.assertEqual(view["worktree"], True)
-        self.assertNotIn("worktree_name", view)
-        self.assertIn("worktree_path", view)
-        self.assertEqual(self.wait_finished(task_id)["status"], "done")
+        started = self.start(cwd=str(repo), worktree=True)
+        self.assertIn("lane-", started["worktree_path"])
+        view = self.running_view(started["task_id"])
+        self.assertEqual(view["worktree_path"], started["worktree_path"])
+        self.assertEqual(self.wait_finished(started["task_id"])["status"], "done")
+
+    def test_parallel_worktrees_do_not_block_each_other(self):
+        repo = self._init_git_repo("repo")
+        os.environ["STUB_SLEEP"] = "2"
+        first = self.start(cwd=str(repo), worktree=True, worktree_name="one")
+        second = self.start(cwd=str(repo), worktree=True, worktree_name="two")
+        self.assertNotEqual(first["worktree_path"], second["worktree_path"])
+        self.assertEqual(self.wait_finished(first["task_id"])["status"], "done")
+        self.assertEqual(self.wait_finished(second["task_id"])["status"], "done")
 
     def test_omitting_worktree_keeps_the_old_shape(self):
         task_id = self.start()["task_id"]
         self.assertNotIn("worktree", self.meta(task_id))
         self.wait_finished(task_id)
-        args = self.stub_args(task_id)
-        self.assertEqual(args["worktree"], "<unset>")
-        self.assertEqual(args["worktree_name"], "<unset>")
         view = server.task_view(server.load_config(), task_id)
         for key in ("worktree", "worktree_name", "worktree_path"):
             self.assertNotIn(key, view)
@@ -356,13 +419,15 @@ class WorktreePassthrough(Base):
         with self.assertRaisesRegex(server.Refused, "worktree_name requires worktree"):
             self.start(worktree_name="solo")
 
-    def test_refused_when_the_script_lacks_support(self):
-        os.environ["STUB_OMIT_FLAGS"] = "--worktree,--worktree-name"
-        with self.assertRaisesRegex(server.Refused, "does not advertise --worktree"):
-            self.start(worktree=True)
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
-            self.assertEqual(server.check_config(), 0)  # optional capability never fails check_config
+    def test_worktree_requires_a_git_repo(self):
+        # TMP_ROOT sits inside this project's checkout; use a sibling under $HOME instead.
+        nogit = Path(tempfile.mkdtemp(prefix="gdm-nogit-", dir=Path.home()))
+        try:
+            self.save_config(allowed_dirs=[str(self.work), str(nogit)])
+            with self.assertRaisesRegex(server.Refused, "inside a git repository"):
+                self.start(cwd=str(nogit), worktree=True)
+        finally:
+            shutil.rmtree(nogit, ignore_errors=True)
 
 
 class ResumeAndCancel(Base):
@@ -484,18 +549,31 @@ class ToolsAndConfig(Base):
             {"role", "title", "brief", "cwd", "timeout_seconds", "resume_task", "worktree", "worktree_name"},
         )
 
-    def test_check_config_validates_flags_and_roles(self):
+    def test_check_config_validates_the_claude_cli_and_roles(self):
         out = io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(server.check_config(), 0)
         shown, _ = json.JSONDecoder().raw_decode(out.getvalue())
-        self.assertEqual(set(shown["resolved_roles"]), {"coder", "fail", "hang"})
+        self.assertEqual(set(shown["resolved_roles"]), {"coder", "fail", "hang", "denied"})
+        self.assertEqual(shown["claude_bin"], str(HERE / "stub_claude.sh"))
+        self.assertIn("stub-claude", shown["claude_version"])
+        self.assertEqual(shown["resolved_roles"]["coder"]["permission_mode"], "acceptEdits")
+        self.assertEqual(shown["resolved_roles"]["hang"]["model"], "stub-hang")
 
-        os.environ["STUB_OMIT_FLAGS"] = "--resume"
+        self.save_config(claude_bin="/nonexistent/claude")
         err = io.StringIO()
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
             self.assertEqual(server.check_config(), 2)
-        self.assertIn("--resume", err.getvalue())
+        self.assertIn("not found", err.getvalue())
+
+    def test_scout_defaults_to_read_only(self):
+        self.save_config(allowed_roles=["coder", "scout"])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(server.check_config(), 0)
+        shown, _ = json.JSONDecoder().raw_decode(out.getvalue())
+        self.assertEqual(shown["resolved_roles"]["scout"]["permission_mode"], "plan")
+        self.assertNotIn("Edit", shown["resolved_roles"]["scout"]["allowed_tools"])
 
 
 if __name__ == "__main__":

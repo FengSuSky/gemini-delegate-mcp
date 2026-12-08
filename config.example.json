@@ -7,11 +7,16 @@
   "max_timeout_seconds": 3600,
   "max_brief_chars": 20000,
   "test_cmd": "pytest,uv,python3,.venv/bin/python,ruff,node,npm,npx,pnpm,bash,git status,git diff,git log,git show,git branch,git add,git commit,git push,ls,wc",
-  "allow_fallback": false,
   "keep_session": true,
   "retention_days": 14,
   "shell": "/bin/zsh",
   "login_shell": true,
-  "run_delegate": "~/.agents/skills/multi-agent-delegation/scripts/run_delegate.sh",
+  "claude_bin": "claude",
+  "model": "sonnet",
+  "effort": "high",
+  "no_skills": false,
+  "strict_mcp": false,
+  "max_budget_usd": "",
+  "role_overrides": {},
   "state_dir": "~/work/gemini-delegate-mcp/tasks"
 }

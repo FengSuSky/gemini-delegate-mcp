@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
-"""Expose quick local commands and the multi-agent delegation script (run_delegate.sh)
-to the Gemini desktop app as five MCP tools: ``local_exec`` for a short synchronous
+"""Expose quick local commands and direct Claude Code CLI delegations to the
+Gemini desktop app as five MCP tools: ``local_exec`` for a short synchronous
 command, and ``delegate_start`` / ``delegate_check`` / ``delegate_list`` /
 ``delegate_cancel`` for work that must outlive a single tool call.
+
+Delegations run the local ``claude`` CLI directly (``claude -p``); there is no
+dependency on multi-agent-delegation-kit or run_delegate.sh.
 
 The Gemini client cuts a single tool call off at roughly 30 seconds, so a
 delegation is split the way any long job is: ``delegate_start`` hands the work to
@@ -44,11 +47,12 @@ from pydantic import Field
 BASE_DIR = Path(__file__).resolve().parent
 TASK_ID_RE = re.compile(r"^\d{8}T\d{6}Z-[0-9a-f]{8}$")
 SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_.\-]{1,200}$")
-# run_delegate.sh turns --worktree-name into a path component; keep it to one safe one.
+# worktree_name becomes a path component; keep it to one safe one.
 WORKTREE_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
-WORKTREE_LOG_RE = re.compile(r"^\[DELEGATE\] worktree: (.+)$", re.MULTILINE)
 # The verdict the delegation protocol asks the agent to end with; models add bold, a bullet or a full stop.
-STATUS_LINE_RE = re.compile(r"^\s*(?:[-*>]\s*)?\**\s*STATUS\s*\**\s*[:：]\s*\**\s*(done|partial|blocked)\b", re.I)
+STATUS_LINE_RE = re.compile(
+    r"^\s*(?:[-*>]\s*)?\**\s*STATUS\s*\**\s*[:：]\s*\**\s*(done|partial|blocked|needs_input)\b", re.I
+)
 RESUMABLE_STATUSES = ("done", "timeout", "failed")
 KILL_GRACE_SECONDS = 5
 STARTUP_GRACE_SECONDS = 5
@@ -60,14 +64,26 @@ MAX_WAIT_SECONDS = 20
 DEFAULT_WAIT_SECONDS = 15
 RECENT_PROGRESS = 5
 SANDBOX_HINT = " (in the Gemini app, turn on 'Allow full file access' for this MCP server)"
-DELEGATE_KIT_URL = "https://github.com/FengSuSky/multi-agent-delegation-kit"
-# Flags this server passes to run_delegate.sh; --check-config refuses a script that lacks any of them.
-DELEGATE_FLAGS = ("--resolve-only", "--fallback", "--timeout", "--session-id", "--resume")
-DELEGATE_KIT_GUIDE = (
-    f"gemini-delegate-mcp runs the multi-agent-delegation-kit script {DELEGATE_KIT_URL}; "
-    "install or update it with ./install.sh and point run_delegate in config.json at the installed "
-    "~/.agents/skills/multi-agent-delegation/scripts/run_delegate.sh"
-)
+# Keys from older config.json files; tolerated (warned about) so an upgrade does not crash.
+DEPRECATED_KEYS = ("run_delegate", "allow_fallback")
+
+DISPATCH_PROMPT = """You are a delegated coding agent working on one self-contained task.
+
+Take the safest reasonable assumption and keep going when a minor ambiguity can be resolved without risk.
+
+If you hit a genuine blocker, or need a decision or information that only the orchestrator or the user can provide, stop cleanly instead of guessing. Then report:
+1. The concrete question(s) you need answered.
+2. Your recommended default answer for each.
+3. What you would do next once answered.
+End with a final line `STATUS: needs_input`.
+
+End every run with exactly one final status line:
+- `STATUS: done` when the acceptance criteria are met.
+- `STATUS: partial` when some of the work is done but something remains.
+- `STATUS: blocked` when you cannot make progress for a reason that is not a question.
+- `STATUS: needs_input` when you need an answer or decision before continuing.
+
+Keep the final report within 5 lines: what changed, why, the last line of the acceptance command, then the status line."""
 
 DEFAULTS: dict[str, Any] = {
     "allowed_dirs": [],
@@ -78,21 +94,34 @@ DEFAULTS: dict[str, Any] = {
     "max_timeout_seconds": 3600,
     "max_brief_chars": 20000,
     # Command prefixes the delegated Claude Code may run unattended; each becomes a
-    # Bash(<prefix>:*) rule. Empty leaves it to run_delegate.sh's layered config,
-    # whose default (python3) cannot run tests in a Node/Go/uv repo.
+    # Bash(<prefix>:*) rule appended to the coder role's allowed tools.
     "test_cmd": "",
-    # run_delegate.sh falls back to the "fast" role (AGY quota) when a channel
-    # fails; keep that opt-in so a delegation never drifts to another quota pool.
-    "allow_fallback": False,
     "keep_session": True,
     "retention_days": 14,
     "shell": "/bin/zsh",
     # A login shell supplies the PATH, proxy and endpoint variables the CLIs need;
     # the Gemini app spawns MCP servers with a bare GUI environment.
     "login_shell": True,
-    "run_delegate": "~/.agents/skills/multi-agent-delegation/scripts/run_delegate.sh",
-    # AGY refuses to work outside $HOME, so tasks never go to /tmp.
+    # Claude Code CLI run directly; a bare name is resolved through the login shell.
+    "claude_bin": "claude",
+    "model": "sonnet",
+    "effort": "high",
+    "no_skills": False,
+    "strict_mcp": False,
+    # Empty / "none" / "0" disables --max-budget-usd.
+    "max_budget_usd": "",
+    # Optional per-role overrides: model, effort, permission_mode, allowed_tools,
+    # base_url, api_key_env.
+    "role_overrides": {},
+    # Delegated work must stay under $HOME, so keep task state there too.
     "state_dir": "~/work/gemini-delegate-mcp/tasks",
+}
+
+# Built-in role presets. scout is read-only on purpose; overrides may adjust the
+# details, but a role that is not listed inherits the coder preset.
+ROLE_PRESETS: dict[str, dict[str, Any]] = {
+    "coder": {"permission_mode": "acceptEdits", "allowed_tools": "Read,Edit,Write,Glob,Grep"},
+    "scout": {"permission_mode": "plan", "allowed_tools": "Read,Glob,Grep"},
 }
 
 
@@ -121,22 +150,28 @@ def load_config() -> dict[str, Any]:
             raw = json.loads(path.read_text(encoding="utf-8"))
         except ValueError as exc:
             raise Refused(f"{path} is not valid JSON: {exc}") from None
-        unknown = sorted(set(raw) - set(DEFAULTS))
+        unknown = sorted(set(raw) - set(DEFAULTS) - set(DEPRECATED_KEYS))
         if unknown:
             raise Refused(f"{path}: unknown settings {unknown}")
-        cfg.update(raw)
+        for key in DEPRECATED_KEYS:
+            if key in raw:
+                log(f"{path}: '{key}' is deprecated and ignored; delegations run claude directly")
+        cfg.update({key: value for key, value in raw.items() if key not in DEPRECATED_KEYS})
     for key in ("allowed_dirs", "allowed_roles"):
         if not isinstance(cfg[key], list) or not all(isinstance(item, str) for item in cfg[key]):
             raise Refused(f"{path}: {key} must be a list of strings")
     if not isinstance(cfg["test_cmd"], str) or "\n" in cfg["test_cmd"]:
         raise Refused(f"{path}: test_cmd must be a single line of comma-separated command prefixes")
-    cfg["run_delegate"] = Path(cfg["run_delegate"]).expanduser()
+    if not isinstance(cfg["role_overrides"], dict):
+        raise Refused(f"{path}: role_overrides must be an object keyed by role")
+    for role, override in cfg["role_overrides"].items():
+        if not isinstance(override, dict):
+            raise Refused(f"{path}: role_overrides['{role}'] must be an object")
+    cfg["claude_bin"] = str(cfg["claude_bin"]).strip()
+    if not cfg["claude_bin"]:
+        raise Refused(f"{path}: claude_bin must not be empty")
     cfg["state_dir"] = Path(cfg["state_dir"]).expanduser()
     cfg["allowed_dirs"] = [Path(p).expanduser() for p in cfg["allowed_dirs"]]
-    if not cfg["run_delegate"].is_file():
-        raise Refused(
-            f"run_delegate not found: {cfg['run_delegate']}. {DELEGATE_KIT_GUIDE}"
-        )
     if not Path(cfg["shell"]).is_file():
         raise Refused(f"shell not found: {cfg['shell']} (edit config.json)")
     return cfg
@@ -384,10 +419,6 @@ def parse_output(path: Path) -> tuple[str, dict[str, Any]]:
         if outcome:
             info["outcome"] = outcome
         return raw, info
-    # run_delegate.sh writes this report when every channel failed.
-    if data.get("status") == "failed" and isinstance(data.get("attempts"), list):
-        info["failed"] = {"attempts": data["attempts"], "next": data.get("next", "")}
-        return "", info
     for key in ("is_error", "subtype", "terminal_reason", "errors", "num_turns", "duration_ms", "total_cost_usd"):
         if key in data:
             info[key] = data[key]
@@ -440,10 +471,8 @@ def task_view(cfg: dict[str, Any], task_id: str, offset: int = 0, max_chars: int
     view.update(info)
     if "session_id" not in view and SESSION_ID_RE.match(meta.get("session_id") or ""):
         view["session_id"] = meta["session_id"]  # allocated up front, so a timed-out run can still be continued
-    if meta.get("worktree") and "worktree_path" not in view:
-        found = WORKTREE_LOG_RE.search(log_tail(path, limit=4000))
-        if found:
-            view["worktree_path"] = found.group(1).strip()  # the script logs it before the result JSON exists
+    if meta.get("worktree") and "worktree_path" not in view and meta.get("worktree_path"):
+        view["worktree_path"] = meta["worktree_path"]
     if meta.get("error"):
         view["error"] = meta["error"]
     if meta.get("status") == "running":
@@ -461,39 +490,52 @@ def task_view(cfg: dict[str, Any], task_id: str, offset: int = 0, max_chars: int
         "truncated": offset + len(page) < len(text),
     }
     status = meta.get("status")
+    outcome = view.get("outcome")
+    denials = bool(view.get("permission_denials"))
     if status == "running":
         progress = view.get("progress")
+        view["action_required"] = "keep_polling"
         view["next"] = (
-            f"Still running. Keep calling delegate_check with wait_seconds={DEFAULT_WAIT_SECONDS} "
-            "until status leaves 'running' (do not stop to report while it is still active unless the user asks)."
+            f"Task is still running. Poll delegate_check(task_id='{task_id}', "
+            f"wait_seconds={DEFAULT_WAIT_SECONDS}) until status is no longer 'running'."
         )
         if progress:
             view["next"] = (
-                f"Still running, {progress['tool_calls']} tool calls so far (see progress). "
-                f"Keep calling delegate_check with wait_seconds={DEFAULT_WAIT_SECONDS} "
-                "until status leaves 'running' (do not stop to report while it is still active unless the user asks)."
+                f"Task is still running ({progress['tool_calls']} tool calls so far). "
+                f"Poll delegate_check(task_id='{task_id}', wait_seconds={DEFAULT_WAIT_SECONDS}) "
+                "until status is no longer 'running'."
             )
-    elif status == "done" and info.get("permission_denials"):
-        view["next"] = (
-            "The agent finished with permission denial(s); inspect permission_denials "
-            "and verify whether required commands actually ran."
-        )
-    elif status == "done":
-        outcome = view.get("outcome")
-        if outcome == "partial":
-            view["next"] = "The agent reports partial success: tell the user what remains before continuing."
+    elif status == "done" and (outcome in ("needs_input", "blocked", "partial") or denials):
+        view["action_required"] = "respond_or_escalate"
+        if outcome == "needs_input":
+            reason = "The agent stopped and asked for an answer or decision (outcome 'needs_input')."
         elif outcome == "blocked":
-            view["next"] = "The agent reports it was blocked: tell the user why before retrying."
+            reason = "The agent reports it was blocked."
+        elif outcome == "partial":
+            reason = "The agent reports partial success."
         else:
-            view["next"] = "The agent reports success. Verify the changes yourself before telling the user."
+            reason = "The agent finished with permission denial(s); required commands may not have run."
+        view["next"] = (
+            f"{reason} Continue with delegate_start(role='{view.get('role')}', title='...', "
+            f"brief='<answer or guidance>', cwd='{view.get('cwd')}', resume_task='{task_id}') "
+            "if sufficient context is available, or ask the user when a high-risk or user-only "
+            "decision is required."
+        )
     elif status == "timeout":
+        view["action_required"] = "resume_or_report"
         view["next"] = (
             "It ran out of time; its partial changes, if any, are still in the directory. "
-            "delegate_start with resume_task continues the same session, with a longer timeout_seconds."
+            "Resume with delegate_start(resume_task='<task_id>', brief='<guidance>', timeout_seconds=<longer>) "
+            "if continuing is appropriate; otherwise report the timeout to the user."
         )
+    elif status == "done":
+        view["action_required"] = "verify_and_report"
+        view["next"] = "The agent reports success. Verify the changes yourself before telling the user."
     elif status == "cancelled":
+        view["action_required"] = "report_to_user"
         view["next"] = "The task was cancelled. Tell the user; start again only when they want it."
     else:
+        view["action_required"] = "report_to_user"
         view["next"] = "Tell the user what failed; retry only after they agree on a changed brief."
     return view
 
@@ -597,45 +639,49 @@ def workspace_lock_key(cwd: Path, allowed_dirs: list[Path]) -> str:
     return str(top) if top is not None else str(cwd.resolve())
 
 
-def resolve_role(cfg: dict[str, Any], role: str, cwd: Path) -> dict[str, Any]:
-    """Ask the script which harness and model a role maps to, so the caller sees the quota it burns."""
-    command = ["/bin/bash", str(cfg["run_delegate"]), "--role", role, "--dir", str(cwd), "--resolve-only"]
-    try:
-        proc = subprocess.run(command, capture_output=True, text=True, timeout=15, stdin=subprocess.DEVNULL)
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise Refused(f"could not resolve role '{role}': {exc}") from None
-    if proc.returncode != 0:
-        detail = " ".join((proc.stderr or proc.stdout).split())[-400:]
-        raise Refused(f"could not resolve role '{role}': {detail or f'exit code {proc.returncode}'}")
-    try:
-        data = json.loads(proc.stdout)
-    except ValueError:
-        raise Refused(f"could not resolve role '{role}': run_delegate.sh printed nothing usable{SANDBOX_HINT}") from None
-    return {key: data.get(key) or "" for key in ("harness", "model", "mode", "base_url")}
+def resolve_role(cfg: dict[str, Any], role: str) -> dict[str, Any]:
+    """Map a role to the Claude Code CLI settings this server will pass."""
+    preset = ROLE_PRESETS.get(role, ROLE_PRESETS["coder"])
+    target: dict[str, Any] = {
+        "harness": "claude",
+        "role": role,
+        "model": cfg["model"],
+        "effort": cfg["effort"],
+        "permission_mode": preset["permission_mode"],
+        "allowed_tools": preset["allowed_tools"],
+        "base_url": "",
+        "api_key_env": "",
+    }
+    override = (cfg.get("role_overrides") or {}).get(role) or {}
+    # A missing or empty override leaves the preset value in place.
+    for key in ("model", "effort", "permission_mode", "allowed_tools", "base_url", "api_key_env"):
+        if override.get(key):
+            target[key] = str(override[key])
+    if role != "scout" and cfg["test_cmd"]:
+        rules = [f"Bash({prefix.strip()}:*)" for prefix in cfg["test_cmd"].split(",") if prefix.strip()]
+        target["allowed_tools"] = ",".join([target["allowed_tools"], *rules])
+    return target
 
 
 def effective_target(target: dict[str, Any], settings_path: Path | None = None) -> dict[str, Any]:
     """Name what really runs. Behind an Anthropic-compatible endpoint the requested
     alias ('sonnet') can map to another vendor's model, so the endpoint decides
     whose quota the task spends."""
-    env: dict[str, Any] = {}
-    url = target["base_url"]
-    if target["harness"] == "claude":
-        settings = settings_path or Path.home() / ".claude" / "settings.json"
-        try:
-            env = json.loads(settings.read_text(encoding="utf-8")).get("env") or {}
-        except (OSError, ValueError, AttributeError):
-            env = {}
-        if not isinstance(env, dict):
-            env = {}
-        url = url or env.get("ANTHROPIC_BASE_URL") or ""
+    settings = settings_path or Path.home() / ".claude" / "settings.json"
+    try:
+        env = json.loads(settings.read_text(encoding="utf-8")).get("env") or {}
+    except (OSError, ValueError, AttributeError):
+        env = {}
+    if not isinstance(env, dict):
+        env = {}
+    url = target.get("base_url") or env.get("ANTHROPIC_BASE_URL") or ""
     described = dict(target)
     host = urlsplit(url).netloc
     if host:
         described["endpoint_host"] = host
     # Only the settings file says which alias maps to which model there.
-    mapped = env.get(f"ANTHROPIC_DEFAULT_{target['model'].upper()}_MODEL")
-    if target["harness"] == "claude" and not target["base_url"] and mapped:
+    mapped = env.get(f"ANTHROPIC_DEFAULT_{str(target.get('model', '')).upper()}_MODEL")
+    if not target.get("base_url") and mapped:
         described.update(model=mapped, requested_model=target["model"])
     return described
 
@@ -658,48 +704,80 @@ def resume_session(cfg: dict[str, Any], task_id: str, cwd: Path) -> str:
     return session_id
 
 
-def delegate_command(
-    cfg: dict[str, Any],
-    role: str,
-    cwd: Path,
-    path: Path,
-    timeout: int,
-    session_id: str | None,
-    resumed: bool = False,
-    worktree: bool = False,
-    worktree_name: str | None = None,
-) -> list[str]:
+def claude_command(cfg: dict[str, Any], target: dict[str, Any], session_id: str | None, resumed: bool) -> list[str]:
+    """Build the direct `claude` CLI invocation; the brief goes over stdin."""
     command = [
-        "/bin/bash",
-        str(cfg["run_delegate"]),
-        "--role",
-        role,
-        "--dir",
-        str(cwd),
-        "--brief",
-        str(path / "brief.md"),
-        "--out",
-        str(path / "out.json"),
+        cfg["claude_bin"],
+        "-p",
+        "--model",
+        target["model"],
+        "--effort",
+        target["effort"],
+        "--exclude-dynamic-system-prompt-sections",
+        "--permission-mode",
+        target["permission_mode"],
+        "--permission-prompts",
+        "none",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--append-system-prompt",
+        DISPATCH_PROMPT,
     ]
-    if cfg["test_cmd"]:
-        command += ["--test-cmd", cfg["test_cmd"]]
-    if not cfg["allow_fallback"]:
-        command += ["--fallback", "none"]
-    if worktree:
-        command.append("--worktree")
-        if worktree_name:
-            command += ["--worktree-name", worktree_name]
-    command += ["--timeout", f"{timeout}s"]
     if session_id:
-        # --session-id also keeps the session on disk, which is what makes a timed-out run resumable.
+        # --session-id keeps the session on disk, which is what makes a timed-out run resumable.
         command += ["--resume" if resumed else "--session-id", session_id]
+    if cfg["no_skills"]:
+        command.append("--disable-slash-commands")
+    if cfg["strict_mcp"]:
+        command.append("--strict-mcp-config")
+    budget = str(cfg.get("max_budget_usd") or "").strip()
+    if budget and budget.lower() != "none":
+        try:
+            disabled = float(budget) == 0
+        except ValueError:
+            disabled = False
+        if not disabled:
+            command += ["--max-budget-usd", budget]
+    # Variadic: keep it last, the brief is on stdin so it cannot swallow the prompt.
+    command += ["--allowedTools", target["allowed_tools"]]
     return command
 
 
-def script_supports(cfg: dict[str, Any], flag: str) -> bool:
-    """Whether the installed run_delegate.sh advertises flag, the same probe check_config uses."""
-    code, help_text = delegate_help(cfg)
-    return code == 0 and flag in help_text
+def resolve_claude_bin(cfg: dict[str, Any]) -> Path | None:
+    """Locate the Claude Code CLI, checking inside the login shell when one is used."""
+    name = str(cfg["claude_bin"])
+    if "/" in name:
+        path = Path(name).expanduser()
+        return path if path.is_file() and os.access(path, os.X_OK) else None
+    if cfg["login_shell"]:
+        try:
+            proc = subprocess.run(
+                [cfg["shell"], "-l", "-c", f"command -v {shlex.quote(name)}"],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                stdin=subprocess.DEVNULL,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        found = proc.stdout.strip().splitlines()
+        if proc.returncode == 0 and found:
+            path = Path(found[0]).expanduser()
+            if path.is_file() and os.access(path, os.X_OK):
+                return path
+        return None
+    found = shutil.which(name)
+    return Path(found) if found else None
+
+
+def create_worktree(repo_root: Path, worktree_path: Path) -> None:
+    """Create a detached worktree at worktree_path; it is never removed automatically."""
+    worktree_path.parent.mkdir(parents=True, exist_ok=True)
+    proc = _git_run(repo_root, ["worktree", "add", "--detach", str(worktree_path), "HEAD"], timeout=120)
+    if proc is None or proc.returncode != 0:
+        detail = " ".join(((proc.stderr or proc.stdout) if proc else "git not found").split())[:400]
+        raise Refused(f"could not create git worktree at {worktree_path}: {detail or 'git failed'}")
 
 
 def launch_command(cfg: dict[str, Any], path: Path) -> list[str]:
@@ -733,17 +811,23 @@ def start_task(
                 "worktree_name may only contain letters, digits, dot, underscore and hyphen "
                 f"(got '{worktree_name}')."
             )
-    if worktree and not script_supports(cfg, "--worktree"):
+    claude_bin = resolve_claude_bin(cfg)
+    if claude_bin is None:
         raise Refused(
-            f"{cfg['run_delegate']} does not advertise --worktree; update multi-agent-delegation-kit "
-            f"to use worktree=true. {DELEGATE_KIT_GUIDE}"
+            f"Claude Code CLI not found: claude_bin={cfg['claude_bin']!r}. Install Claude Code "
+            "or point claude_bin at it in config.json."
         )
+    cfg["claude_bin"] = str(claude_bin)
     path = resolve_cwd(cfg, cwd)
     brief = (brief or "").strip()
     if not brief or len(brief) > cfg["max_brief_chars"]:
         raise Refused(f"The brief must be 1 to {cfg['max_brief_chars']} characters long (got {len(brief)}).")
     timeout = min(max(timeout_seconds or cfg["default_timeout_seconds"], cfg["min_timeout_seconds"]), cfg["max_timeout_seconds"])
-    target = effective_target(resolve_role(cfg, role, path))
+    role_target = resolve_role(cfg, role)
+    target = effective_target(role_target)
+    repo_root = git_toplevel(path) if worktree else None
+    if worktree and repo_root is None:
+        raise Refused(f"worktree=true needs cwd to be inside a git repository (got {path}).")
     if resume_task:
         session_id = resume_session(cfg, resume_task, path)
     elif cfg["keep_session"]:
@@ -761,9 +845,20 @@ def start_task(
                 "wait for one to finish."
             )
         task_id = f"{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:8]}"
-        run_cwd = path
-        git_root = workspace_git_root(path, cfg["allowed_dirs"])
-        lock_key = str(git_root) if git_root is not None else str(path.resolve())
+        worktree_path: Path | None = None
+        if worktree:
+            assert repo_root is not None
+            name = worktree_name or f"lane-{task_id.split('-')[-1]}"
+            worktree_path = Path(os.environ.get("TMPDIR") or "/tmp") / "delegate-worktrees" / repo_root.name / name
+            if worktree_path.exists():
+                raise Refused(f"worktree path already exists: {worktree_path}; pass a different worktree_name.")
+            run_cwd = worktree_path
+            git_root = worktree_path
+            lock_key = str(worktree_path)
+        else:
+            run_cwd = path
+            git_root = workspace_git_root(path, cfg["allowed_dirs"])
+            lock_key = str(git_root) if git_root is not None else str(path.resolve())
         for task in running:
             task_key = task.get("lock_key") or (
                 workspace_lock_key(Path(task["cwd"]), cfg["allowed_dirs"]) if task.get("cwd") else ""
@@ -776,16 +871,19 @@ def start_task(
         prune(cfg)
 
         task_dir = cfg["state_dir"] / task_id
-        head_before = git_head(git_root) if git_root is not None else ""
         try:
             cfg["state_dir"].mkdir(mode=0o700, parents=True, exist_ok=True)
             task_dir.mkdir(mode=0o700)
             (task_dir / "brief.md").write_text(brief, encoding="utf-8")
             os.chmod(task_dir / "brief.md", 0o600)
+            if worktree_path is not None and repo_root is not None:
+                create_worktree(repo_root, worktree_path)
+            head_before = git_head(git_root) if git_root is not None else ""
             meta: dict[str, Any] = {
                 "role": role,
                 "title": title.strip(),
-                "cwd": str(run_cwd),
+                "cwd": str(path),
+                "run_cwd": str(run_cwd),
                 "lock_key": lock_key,
                 "git_root": str(git_root) if git_root is not None else "",
                 "git_head_before": head_before,
@@ -796,13 +894,12 @@ def start_task(
                 "resumes": resume_task or "",
                 "session_id": session_id or "",
                 "target": target,
-                "command": delegate_command(
-                    cfg, role, run_cwd, task_dir, timeout, session_id, bool(resume_task), worktree, worktree_name
-                ),
+                "command": claude_command(cfg, role_target, session_id, bool(resume_task)),
             }
             if worktree:
                 meta["worktree"] = True
                 meta["worktree_name"] = worktree_name or ""
+                meta["worktree_path"] = str(worktree_path)
             write_meta(task_dir, meta)
             with open(task_dir / "runner.log", "ab") as runner_log:
                 proc = subprocess.Popen(
@@ -818,6 +915,9 @@ def start_task(
         except OSError as exc:
             shutil.rmtree(task_dir, ignore_errors=True)
             raise Refused(f"could not start the runner: {exc}.{SANDBOX_HINT}") from None
+        except Refused:
+            shutil.rmtree(task_dir, ignore_errors=True)
+            raise
         update_meta(task_dir, pid=proc.pid)
 
     log(f"started {task_id} role={role} target={target['harness']}:{target['model']} cwd={run_cwd}")
@@ -826,20 +926,21 @@ def start_task(
         "status": "running",
         "role": role,
         "target": target,
-        "cwd": str(run_cwd),
+        "cwd": str(path),
         "timeout_seconds": timeout,
         "session_id": session_id,
         "brief_preview": brief[:500],
+        "action_required": "keep_polling",
         "next": (
-            f"Call delegate_check with task_id='{task_id}' and wait_seconds={DEFAULT_WAIT_SECONDS}, "
-            "and keep polling until status leaves 'running'."
+            f"Task started in the background. Poll delegate_check(task_id='{task_id}', "
+            f"wait_seconds={DEFAULT_WAIT_SECONDS}) until status is no longer 'running'."
         ),
     }
     if worktree:
         result["worktree"] = True
+        result["worktree_path"] = str(worktree_path)
         if worktree_name:
             result["worktree_name"] = worktree_name
-        result["next"] += " The worktree path shows up in delegate_check as worktree_path once the script creates it."
     return result
 
 
@@ -922,43 +1023,104 @@ def cancel_task(task_id: str) -> dict[str, Any]:
     return result
 
 
+def extract_result_event(path: Path, max_bytes: int = 2_000_000) -> dict[str, Any] | None:
+    """Return the last {"type": "result", ...} event from the stream-json output, if any."""
+    events_path = path / "out.json.events.jsonl"
+    if not events_path.is_file():
+        return None
+    try:
+        with open(events_path, "rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            size = handle.tell()
+            start = max(0, size - max_bytes)
+            handle.seek(start)
+            raw = handle.read().decode("utf-8", errors="replace")
+    except OSError:
+        return None
+    lines = raw.splitlines()
+    if start > 0 and lines:
+        lines = lines[1:]  # drop a potentially truncated first line
+    for line in reversed(lines):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(event, dict) and event.get("type") == "result":
+            return event
+    return None
+
+
+def write_result_event(path: Path, meta: dict[str, Any]) -> None:
+    """Copy the final result event into out.json, tagging the worktree the task ran in."""
+    event = extract_result_event(path)
+    if event is None:
+        return  # leave out.json absent: task_view falls back to runner.log
+    if meta.get("worktree_path"):
+        event["worktree_path"] = meta["worktree_path"]
+    out = path / "out.json"
+    out.write_text(json.dumps(event, ensure_ascii=False) + "\n", encoding="utf-8")
+    os.chmod(out, 0o600)
+
+
 def run_task(path: Path) -> int:
     """Entry point of the detached runner: execute one task under its deadline."""
     meta = read_meta(path)
+    run_cwd = Path(meta.get("run_cwd") or meta["cwd"])
+    target = meta.get("target") or {}
+    env = dict(os.environ)
+    if target.get("base_url"):
+        env["ANTHROPIC_BASE_URL"] = str(target["base_url"])
+    key_env = target.get("api_key_env")
+    if key_env and os.environ.get(key_env):
+        env["ANTHROPIC_API_KEY"] = os.environ[str(key_env)]
     with open(path / "runner.log", "ab") as runner_log:
         runner_log.write(f"[runner {iso(time.time())}] {' '.join(meta['command'])}\n".encode("utf-8"))
         runner_log.flush()
+        brief_in = open(path / "brief.md", "rb")
+        events_out = open(path / "out.json.events.jsonl", "wb")
         try:
-            child = subprocess.Popen(
-                meta["command"],
-                stdin=subprocess.DEVNULL,
-                stdout=runner_log,
-                stderr=runner_log,
-                start_new_session=True,
-                cwd=meta["cwd"],
-            )
-        except OSError as exc:
-            end_task(path, "failed", error=f"could not launch the delegate: {exc}")
-            return 1
-        meta = update_meta(path, pid=os.getpid(), child_pid=child.pid)
-        try:
-            code = child.wait(timeout=meta["timeout_seconds"])
-        except subprocess.TimeoutExpired:
-            terminate_group(child.pid, lambda: child.poll() is not None)
-            changes = capture_git_changes(Path(meta["git_root"]), meta.get("git_head_before")) if meta.get("git_root") else None
-            fields: dict[str, Any] = {
-                "error": f"stopped after {meta['timeout_seconds']}s; its partial changes, if any, are still in the directory",
-            }
-            if changes is not None:
-                fields["changes"] = changes
-            end_task(path, "timeout", **fields)
-            return 124
-        changes = capture_git_changes(Path(meta["git_root"]), meta.get("git_head_before")) if meta.get("git_root") else None
-        fields = {"exit_code": code}
-        if changes is not None:
-            fields["changes"] = changes
-        end_task(path, "done" if code == 0 else "failed", **fields)
-        return code
+            try:
+                child = subprocess.Popen(
+                    meta["command"],
+                    stdin=brief_in,
+                    stdout=events_out,
+                    stderr=runner_log,
+                    start_new_session=True,
+                    cwd=run_cwd,
+                    env=env,
+                )
+            except OSError as exc:
+                end_task(path, "failed", error=f"could not launch claude: {exc}")
+                return 1
+            meta = update_meta(path, pid=os.getpid(), child_pid=child.pid)
+            timed_out = False
+            try:
+                code = child.wait(timeout=meta["timeout_seconds"])
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                terminate_group(child.pid, lambda: child.poll() is not None)
+                child.wait()
+                code = None
+        finally:
+            brief_in.close()
+            events_out.close()
+    changes = capture_git_changes(Path(meta["git_root"]), meta.get("git_head_before")) if meta.get("git_root") else None
+    fields: dict[str, Any] = {}
+    if timed_out:
+        fields["error"] = (
+            f"stopped after {meta['timeout_seconds']}s; its partial changes, if any, are still in the directory"
+        )
+    else:
+        fields["exit_code"] = code
+    if changes is not None:
+        fields["changes"] = changes
+    if not timed_out:
+        write_result_event(path, meta)
+    end_task(path, "timeout" if timed_out else ("done" if code == 0 else "failed"), **fields)
+    return 124 if timed_out else int(code)
 
 
 def attempt(fn: Callable[..., dict[str, Any]], *args: Any, **kwargs: Any) -> dict[str, Any]:
@@ -1014,13 +1176,19 @@ server = MCPServer(
         "This MCP server runs in the user's unsandboxed login shell with full local toolchain, "
         "network, and git/SSH credential access inside allowed_dirs. "
         "local_exec runs one short command synchronously (<=15s); delegate_start hands self-contained "
-        "tasks to local coding agents (such as Claude Code). "
+        "tasks to the local Claude Code CLI. "
         "When built-in sandboxed tools fail due to sandbox/credential/network restrictions (for example, "
         "git_push failing to read ~/.git-credentials or SSH keys) and the user has already requested "
         "the operation, fall back to local_exec (for quick commands like git push) or delegate_start "
-        "instead of giving up. After delegate_start, keep calling delegate_check(wait_seconds=15) "
-        "until status leaves 'running'; cancel with delegate_cancel if the user changes their mind; "
-        "never run two tasks in the same directory at once."
+        "instead of giving up. "
+        "After delegate_start, DO NOT end your turn while the task is running: keep calling "
+        "delegate_check(wait_seconds=15) in a loop until status leaves 'running'. Read the returned "
+        "action_required: when it is 'respond_or_escalate' (outcome needs_input, blocked or partial, or "
+        "permission denials), answer Claude Code yourself with delegate_start(resume_task=..., brief=...) "
+        "when the conversation or codebase already gives you enough context, and keep polling until "
+        "STATUS: done; pause to ask the user only when the decision is high-risk, irreversible, or needs "
+        "information only they know. Cancel with delegate_cancel if the user changes their mind; never "
+        "run two tasks in the same directory at once."
     ),
 )
 
@@ -1125,12 +1293,14 @@ def local_exec(
         "'## Goal' (one sentence), '## Acceptance' (a command to run in cwd and the expected outcome), "
         "'## Scope' (files that may change and what is forbidden), '## Background' (known facts only), "
         "'## Report back' (at most 5 lines: what changed, why, the last line of the acceptance command, "
-        "then a final line 'STATUS: done', 'STATUS: partial' or 'STATUS: blocked'). "
-        "The agent may edit files in cwd and run the configured test command there. "
+        "then a final line 'STATUS: done', 'STATUS: partial', 'STATUS: blocked' or 'STATUS: needs_input'). "
+        "The agent may edit files in cwd (or the worktree) and run the configured test command there. "
         "cwd must be one of the directories the user has opened for delegation. "
-        "worktree=true runs the agent in a fresh git worktree created by run_delegate.sh instead of "
-        "cwd itself (optional worktree_name, letters/digits/dot/underscore/hyphen only); "
-        "delegate_check then reports the actual path as worktree_path."
+        "worktree=true runs the agent in a fresh detached git worktree created directly by this server "
+        "instead of cwd itself (optional worktree_name, letters/digits/dot/underscore/hyphen only; "
+        "default 'lane-<id>'); the path is returned at once as worktree_path and is never auto-deleted. "
+        "If the agent ends with STATUS: needs_input, answer it with delegate_start(resume_task=...) when "
+        "you can, then keep polling."
     ),
 )
 def delegate_start(
@@ -1149,8 +1319,9 @@ def delegate_start(
     ),
     worktree: bool = Field(
         default=False,
-        description="Create a fresh git worktree for this task instead of working in cwd directly. "
-        "Refused when the installed run_delegate.sh does not support --worktree.",
+        description="Create a fresh detached git worktree for this task instead of working in cwd "
+        "directly. cwd must be inside a git repo. The path is returned at once as worktree_path and "
+        "is never auto-deleted.",
     ),
     worktree_name: str | None = Field(
         default=None,
@@ -1179,10 +1350,14 @@ def delegate_start(
         "a task started with worktree=true reports the worktree it runs in as worktree_path. "
         "Output is paged: while output.truncated is true, call again with "
         "offset = output.offset + output.returned_chars. When status is 'failed', read "
-        "failed.attempts and failed.next and tell the user; do not retry in a loop. "
-        "When status is 'done', outcome is the agent's own verdict ('done', 'partial' or 'blocked') "
-        "when it ended with a STATUS line; inspect permission_denials and changes to verify. "
-        "After 'timeout' or 'failed', delegate_start with resume_task continues the same session."
+        "error/log output and tell the user; do not retry in a loop. "
+        "When status is 'done', outcome is the agent's own verdict ('done', 'partial', 'blocked' or "
+        "'needs_input') when it ended with a STATUS line; inspect permission_denials and changes to verify. "
+        "Always read action_required: 'keep_polling' means call delegate_check again immediately; "
+        "'respond_or_escalate' means answer Claude Code with delegate_start(resume_task=...) yourself when "
+        "you already have enough context (otherwise ask the user); 'resume_or_report' after a timeout; "
+        "'verify_and_report' when it succeeded. After 'timeout' or 'failed', delegate_start with "
+        "resume_task continues the same session."
     ),
 )
 def delegate_check(
@@ -1237,57 +1412,49 @@ def delegate_cancel(task_id: str = Field(description="The task_id returned by de
 # --------------------------------------------------------------------------- entry points
 
 
-def delegate_help(cfg: dict[str, Any]) -> tuple[int, str]:
-    """Run `run_delegate.sh --help` once; check_config uses it to verify CLI compatibility."""
-    try:
-        proc = subprocess.run(
-            ["/bin/bash", str(cfg["run_delegate"]), "--help"],
-            capture_output=True,
-            text=True,
-            timeout=15,
-            stdin=subprocess.DEVNULL,
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        return -1, str(exc)
-    return proc.returncode, f"{proc.stdout}\n{proc.stderr}"
-
-
 def check_config() -> int:
     try:
         cfg = load_config()
     except Refused as exc:
         print(f"config problem: {exc}", file=sys.stderr)
         return 2
-    code, help_text = delegate_help(cfg)
-    missing = [flag for flag in DELEGATE_FLAGS if flag not in help_text]
-    if code != 0 or missing:
-        detail = f"--help exited with {code}" if code != 0 else f"missing flags: {missing}"
+    claude_bin = resolve_claude_bin(cfg)
+    if claude_bin is None:
         print(
-            f"config problem: {cfg['run_delegate']} is not compatible with this server ({detail}).",
+            f"config problem: Claude Code CLI not found (claude_bin={cfg['claude_bin']!r}). "
+            "Install Claude Code (https://docs.claude.com/en/docs/claude-code) or set claude_bin "
+            "in config.json to its executable path.",
             file=sys.stderr,
         )
-        print(DELEGATE_KIT_GUIDE, file=sys.stderr)
         return 2
-    # Resolve every open role once, with a real directory, so a stale kit config surfaces here.
-    probe_dir = next((path for path in cfg["allowed_dirs"] if path.is_dir()), BASE_DIR)
+    try:
+        version = subprocess.run(
+            [str(claude_bin), "--version"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            stdin=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        print(f"config problem: could not run {claude_bin} --version: {exc}", file=sys.stderr)
+        return 2
+    if version.returncode != 0:
+        detail = " ".join((version.stderr or version.stdout).split())[-400:]
+        print(
+            f"config problem: {claude_bin} --version exited with {version.returncode}: "
+            f"{detail or 'no output'}",
+            file=sys.stderr,
+        )
+        return 2
     resolved: dict[str, Any] = {}
     for role in cfg["allowed_roles"]:
-        try:
-            resolved[role] = effective_target(resolve_role(cfg, role, probe_dir))
-        except Refused as exc:
-            print(f"config problem: role '{role}': {exc}", file=sys.stderr)
-            print(DELEGATE_KIT_GUIDE, file=sys.stderr)
-            return 2
+        resolved[role] = effective_target(resolve_role(cfg, role))
     shown = {key: (str(value) if isinstance(value, Path) else value) for key, value in cfg.items()}
     shown["allowed_dirs"] = [str(path) for path in cfg["allowed_dirs"]]
+    shown["claude_bin"] = str(claude_bin)
+    shown["claude_version"] = version.stdout.strip()
     shown["resolved_roles"] = resolved
     print(json.dumps(shown, indent=2, ensure_ascii=False))
-    if code != 0 or "--worktree" not in help_text:
-        print(
-            "note: delegate_start(worktree=true) is unavailable; "
-            f"{cfg['run_delegate']} does not support --worktree.",
-            file=sys.stderr,
-        )
     python = BASE_DIR / ".venv" / "bin" / "python"
     print("\nGemini app -> Settings -> Connectors -> add a custom local MCP server:")
     print("  Name:       gemini-delegate")
