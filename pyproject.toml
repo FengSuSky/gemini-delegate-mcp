@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "gemini-delegate-mcp"
 version = "0.1.0"
-description = "MCP server that exposes the multi-agent-delegation-kit run_delegate.sh to the Gemini desktop app"
+description = "Local MCP server that connects Claude Code CLI to the Gemini desktop app for local command execution and background coding tasks"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
