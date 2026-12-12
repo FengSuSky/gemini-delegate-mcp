@@ -69,6 +69,8 @@ DEPRECATED_KEYS = ("run_delegate", "allow_fallback")
 
 DISPATCH_PROMPT = """You are a delegated coding agent working on one self-contained task.
 
+You already run in the user's login shell with full PATH; run direct commands (e.g. node, pytest, git) rather than export PATH wrappers or shell loops.
+
 Take the safest reasonable assumption and keep going when a minor ambiguity can be resolved without risk.
 
 If you hit a genuine blocker, or need a decision or information that only the orchestrator or the user can provide, stop cleanly instead of guessing. Then report:
@@ -113,6 +115,9 @@ DEFAULTS: dict[str, Any] = {
     # Optional per-role overrides: model, effort, permission_mode, allowed_tools,
     # base_url, api_key_env.
     "role_overrides": {},
+    # Optional fallback environment variables injected into local_exec and delegated
+    # tasks via setdefault (e.g. GIT_AUTHOR_NAME / GIT_AUTHOR_EMAIL).
+    "default_env": {},
     # Delegated work must stay under $HOME, so keep task state there too.
     "state_dir": "~/work/gemini-delegate-mcp/tasks",
 }
@@ -167,6 +172,10 @@ def load_config() -> dict[str, Any]:
     for role, override in cfg["role_overrides"].items():
         if not isinstance(override, dict):
             raise Refused(f"{path}: role_overrides['{role}'] must be an object")
+    if not isinstance(cfg["default_env"], dict) or not all(
+        isinstance(k, str) and isinstance(v, str) for k, v in cfg["default_env"].items()
+    ):
+        raise Refused(f"{path}: default_env must be an object mapping string keys to string values")
     cfg["claude_bin"] = str(cfg["claude_bin"]).strip()
     if not cfg["claude_bin"]:
         raise Refused(f"{path}: claude_bin must not be empty")
@@ -896,6 +905,8 @@ def start_task(
                 "target": target,
                 "command": claude_command(cfg, role_target, session_id, bool(resume_task)),
             }
+            if cfg["default_env"]:
+                meta["default_env"] = dict(cfg["default_env"])
             if worktree:
                 meta["worktree"] = True
                 meta["worktree_name"] = worktree_name or ""
@@ -1071,6 +1082,8 @@ def run_task(path: Path) -> int:
     run_cwd = Path(meta.get("run_cwd") or meta["cwd"])
     target = meta.get("target") or {}
     env = dict(os.environ)
+    for key, value in (meta.get("default_env") or {}).items():
+        env.setdefault(str(key), str(value))
     if target.get("base_url"):
         env["ANTHROPIC_BASE_URL"] = str(target["base_url"])
     key_env = target.get("api_key_env")
@@ -1203,6 +1216,9 @@ def run_local_exec(command: str, cwd: str, timeout_seconds: int = DEFAULT_WAIT_S
     timeout = min(max(int(timeout_seconds), 1), MAX_WAIT_SECONDS)
     limit = min(max(int(max_chars), 100), 20000)
     argv = [cfg["shell"], "-l", "-c", cmd_text] if cfg["login_shell"] else ["/bin/sh", "-c", cmd_text]
+    env = dict(os.environ)
+    for key, value in (cfg.get("default_env") or {}).items():
+        env.setdefault(str(key), str(value))
     started = time.monotonic()
     try:
         proc = subprocess.Popen(
@@ -1212,6 +1228,7 @@ def run_local_exec(command: str, cwd: str, timeout_seconds: int = DEFAULT_WAIT_S
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             start_new_session=True,
+            env=env,
         )
     except OSError as exc:
         raise Refused(f"could not run the command: {exc}.{SANDBOX_HINT}") from None

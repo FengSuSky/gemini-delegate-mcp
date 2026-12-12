@@ -575,6 +575,29 @@ class ToolsAndConfig(Base):
         self.assertEqual(shown["resolved_roles"]["scout"]["permission_mode"], "plan")
         self.assertNotIn("Edit", shown["resolved_roles"]["scout"]["allowed_tools"])
 
+    def test_default_env_validation_and_propagation(self):
+        self.save_config(default_env={"GDM_TEST_FALLBACK": "from_cfg"})
+        os.environ.pop("GDM_TEST_FALLBACK", None)
+        res = server.local_exec(command="echo $GDM_TEST_FALLBACK", cwd=str(self.work))
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual(res["stdout"].strip(), "from_cfg")
+
+        os.environ["GDM_TEST_FALLBACK"] = "from_os"
+        try:
+            res2 = server.local_exec(command="echo $GDM_TEST_FALLBACK", cwd=str(self.work))
+            self.assertEqual(res2["stdout"].strip(), "from_os")
+        finally:
+            os.environ.pop("GDM_TEST_FALLBACK", None)
+
+        task_id = self.start()["task_id"]
+        self.assertEqual(self.meta(task_id)["default_env"], {"GDM_TEST_FALLBACK": "from_cfg"})
+        self.assertEqual(self.wait_finished(task_id)["status"], "done")
+
+        self.cfg_path.write_text(json.dumps({**self.cfg, "default_env": {"BAD": 123}}), encoding="utf-8")
+        refused = server.delegate_start(role="coder", title="x", brief="b", cwd=str(self.work))
+        self.assertEqual(refused["status"], "refused")
+        self.assertIn("default_env", refused["reason"])
+
 
 if __name__ == "__main__":
     unittest.main()
